@@ -1,8 +1,8 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
 import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
@@ -13,11 +13,16 @@ const agentDir = process.env.OCB_CONTRACT_DIR;
 if (!agentDir) throw new Error("Run through tests/run-contract.mjs");
 process.env.PI_CODING_AGENT_DIR = join(agentDir, "bridge");
 process.env.CLAUDE_CONFIG_DIR = join(agentDir, "bridge", "cc");
+const debugPath = join(agentDir, "bridge", "fixture-debug.log");
+process.env.CLAUDE_BRIDGE_DEBUG = "1";
+process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
+delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
 let messages = [];
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
 	query({ options, prompt }) {
+		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
 		const batch = typeof messages === "function" ? messages(closed.promise) : messages;
 		const call = { options, closed: false, delivered: [], input: prompt };
@@ -98,6 +103,232 @@ console.log("ok   overlapping subagent loads preserve Claude provider access for
 const fallback = await run([assistant("ONE ANSWER"), success("ONE ANSWER")]);
 assert.equal(fallback.content.map((block) => block.text ?? "").join(""), "ONE ANSWER");
 console.log("ok   completed assistant + result fallback emits the answer once");
+
+{
+	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
+	const before = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").length;
+	const result = await run([{ ...success("result-only"), usage: { input_tokens: 200, output_tokens: 15, cache_read_input_tokens: 1000 } }]);
+	assert.equal(result.usage.input, 200);
+	assert.equal(result.usage.cacheRead, 1000);
+	assert.ok(result.usage.cost.total > 0);
+	const rows = readFileSync(ledgerPath, "utf8").trimEnd().split("\n").slice(before).map(JSON.parse);
+	assert.deepEqual(rows.map(({ kind, input, output }) => ({ kind, input, output })), [{ kind: "turn-summary", input: 200, output: 15 }]);
+}
+console.log("ok   result-only replies are priced and ledgered as main-loop totals, not unseen requests");
+
+function toolRequest(id) {
+	return { type: "assistant", message: { content: [
+		{ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} },
+	] } };
+}
+function toolResult(id, text) {
+	return { role: "toolResult", toolCallId: id, content: [{ type: "text", text }], timestamp: 3 };
+}
+async function withToolClient(server, action) {
+	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+	await server.instance.connect(serverSide);
+	const client = new Client({ name: "provider-fixture", version: "1" });
+	try {
+		await client.connect(clientSide);
+		return await action(client);
+	} finally {
+		await client.close();
+		await server.instance.close();
+	}
+}
+
+{
+	const options = { sessionId: "back-to-back", parentSessionId: "regular-subagent-parent", cwd: agentDir };
+	messages = [success("first reply")];
+	const first = registered.streamSimple(model, context, options);
+	const oldQuery = queries.at(-1);
+	await first.result();
+	assert.equal(oldQuery.closed, true, "a terminal reply means its SDK query is already closed");
+	messages = async function* () {
+		yield toolRequest("toolu_successor");
+		const result = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+		assert.equal(result?.content[0]?.text, "second query's tool result");
+		yield success("second reply");
+	};
+	const call = await registered.streamSimple(model, context, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	const continuation = { ...context, messages: [...context.messages, call, toolResult("toolu_successor", "second query's tool result")] };
+	const answer = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(answer.content[0]?.text, "second reply");
+}
+console.log("ok   an immediate successor retains its own MCP tool-result routing");
+{
+	const debug = readFileSync(debugPath, "utf8");
+	assert.match(debug, /provider: fresh query/);
+	assert.doesNotMatch(debug, /second query's tool result|fixture-private-stderr|prompt=test/);
+	assert.equal(queries.at(-1).options.debugFile, undefined, "routine debugging does not enable SDK captures");
+}
+console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: "checkpoint-recovery", cwd: agentDir };
+	const prior = { role: "user", content: "first question", timestamp: 1 };
+	const history = { ...context, messages: [prior, ...context.messages] };
+	const initial = await run([success("initial")], history, options);
+	const cleanId = queries.at(-1).options.resume;
+	const cleanPath = sessionPath(cleanId, agentDir);
+	appendFileSync(cleanPath, JSON.stringify({ type: "marker", sessionId: cleanId, note: "CLAUDE-ONLY RECORD" }) + "\n");
+	const followUp = { ...history, messages: [...history.messages, initial, { role: "user", content: "follow-up", timestamp: 3 }] };
+	const broken = await run((async function* () {
+		appendFileSync(cleanPath, '{"partial":');
+		yield assistant("partial turn");
+		throw new Error("offline transport lost");
+	})(), followUp, options);
+	assert.equal(broken.stopReason, "error");
+	assert.match(broken.errorMessage, /transport lost/);
+	const answer = await run([success("recovered")], followUp, options);
+	assert.equal(answer.content[0]?.text, "recovered");
+	const resumed = queries.at(-1).options.resume;
+	assert.notEqual(resumed, cleanId);
+	const mirror = readFileSync(sessionPath(resumed, agentDir), "utf8");
+	assert.match(mirror, /CLAUDE-ONLY RECORD/);
+	assert.doesNotMatch(mirror, /"partial"/);
+}
+console.log("ok   transport errors recover the last verified Claude-written checkpoint");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: "abort-first-turn", cwd: agentDir };
+	let previous;
+	for (let i = 0; i < 3; i++) {
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			waiting.resolve();
+			await closed;
+		};
+		const controller = new AbortController();
+		const result = registered.streamSimple(model, context, { ...options, signal: controller.signal }).result();
+		await waiting.promise;
+		const { sessionId } = queries.at(-1).options;
+		assert.ok(sessionId);
+		if (previous) {
+			assert.notEqual(sessionId, previous);
+			assert.equal(existsSync(sessionPath(previous, agentDir)), false, "old mirror is removed after its replacement takes ownership");
+		}
+		const file = sessionPath(sessionId, agentDir);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, '{"interrupted":true}\n');
+		controller.abort();
+		assert.equal((await result).stopReason, "aborted");
+		previous = sessionId;
+	}
+}
+console.log("ok   even the first interrupted turn rotates its mirror, without accumulating stale copies");
+
+{
+	const options = { sessionId: "premature-eof", cwd: agentDir };
+	const broken = await run([assistant("partial reply")], context, options);
+	assert.equal(broken.stopReason, "error");
+	assert.match(broken.errorMessage, /terminal result/);
+	assert.equal(broken.content[0]?.text, "partial reply");
+	const before = queries.length;
+	const warm = await registered.streamSimple(model, context, { ...options, maxTokens: 1 }).result();
+	assert.equal(warm.stopReason, "error");
+	assert.equal(queries.length, before, "an interrupted query's mirror cannot be warmed");
+	const summary = await run([assistant("partial summary")], { ...context, tools: [] });
+	assert.equal(summary.stopReason, "error");
+	assert.match(summary.errorMessage, /terminal result/);
+	assert.equal(summary.content[0]?.text, "partial summary");
+}
+console.log("ok   provider and one-shot turns reject EOF without a terminal result");
+
+for (const trailingSteer of [false, true]) {
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: `tool-retry-${trailingSteer}`, cwd: agentDir };
+	const id = `toolu_retry_${trailingSteer}`;
+	const reject = Promise.withResolvers();
+	const ended = Promise.withResolvers();
+	messages = async function* (closed) {
+		void closed.then(ended.resolve);
+		yield toolRequest(id);
+		await reject.promise;
+		yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["You've hit your session limit"] };
+	};
+	const call = await registered.streamSimple(model, context, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	reject.resolve();
+	await ended.promise;
+	const history = [...context.messages, call, toolResult(id, "ALREADY EXECUTED")];
+	if (trailingSteer) history.push({ role: "user", content: "KEEP THE STEER", timestamp: 4 });
+	const continuation = { ...context, messages: history };
+	const before = queries.length;
+	messages = [success("RESUMED")];
+	const failed = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(failed.stopReason, "error");
+	assert.match(failed.errorMessage, /session limit/);
+	assert.equal(queries.length, before, "report the failure without sending a new request");
+	const answer = await registered.streamSimple(model, continuation, options).result();
+	assert.equal(answer.content[0]?.text, "RESUMED");
+	assert.equal(queries.length, before + 1, "retry must make a request");
+	const resumed = queries.at(-1);
+	const mirror = readFileSync(sessionPath(resumed.options.resume, options.cwd), "utf8");
+	assert.match(mirror, /ALREADY EXECUTED/);
+	assert.doesNotMatch(mirror, /no tool result recorded/);
+	if (trailingSteer) assert.equal(resumed.input[0].text, "KEEP THE STEER");
+}
+console.log("ok   a failed tool round reports the error once and retry reuses completed results");
+
+{
+	const resetsAt = Math.floor(Date.now() / 1000) + 2 * 86400;
+	const stale = resetsAt - 86400;
+	const info = { status: "rejected", rateLimitType: "seven_day", resetsAt,
+		unifiedWindows: { five_hour: { utilization: 1.1, resetsAt: stale } } };
+	const error = { type: "result", subtype: "error_during_execution", is_error: true, errors: ["You've hit your session limit"] };
+	const rejected = await run([{ type: "rate_limit_event", rate_limit_info: info }, error]);
+	assert.match(rejected.errorMessage, /Claude usage limit reached/);
+	assert.ok(rejected.errorMessage.includes(new Date(resetsAt * 1000).toISOString()));
+	assert.ok(!rejected.errorMessage.includes(new Date(stale * 1000).toISOString()));
+	const credits = await run([{ type: "rate_limit_event", rate_limit_info: { ...info, errorCode: "credits_required" } }, error]);
+	assert.match(credits.errorMessage, /credits_required/);
+	assert.doesNotMatch(credits.errorMessage, /reset/i);
+	const noEvent = await run([error]);
+	assert.doesNotMatch(noEvent.errorMessage, /reset at /, "a new query never inherits a saved reset hint");
+}
+console.log("ok   plan-limit retries use their own typed reset; credit requirements are not timed resets");
+
+{
+	const streamEvent = (event) => ({ type: "stream_event", event });
+	for (const [stop, expected] of [["max_tokens", "length"], ["tool_use", "error"]]) {
+		const answer = await run([
+			streamEvent({ type: "message_start" }),
+			streamEvent({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_truncated", name: "mcp__custom-tools__read", input: {} } }),
+			streamEvent({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"already-valid.txt"' } }),
+			streamEvent({ type: "content_block_stop", index: 0 }),
+			streamEvent({ type: "message_delta", delta: { stop_reason: stop } }),
+			streamEvent({ type: "message_stop" }),
+		]);
+		assert.equal(answer.stopReason, expected);
+		assert.ok(!answer.content.some((block) => block.type === "toolCall"));
+		assert.equal(queries.at(-1).closed, true);
+		if (expected === "error") assert.match(answer.errorMessage, /invalid tool arguments/);
+	}
+}
+console.log("ok   truncated or malformed tool input never reaches OMP as a runnable call");
+
+for (const sessionId of ["main:side:one-off", "main:side:conversation:btw:test:0"]) {
+	messages = async function* (closed) {
+		yield toolRequest("toolu_side_denied");
+		await closed;
+	};
+	const answer = await registered.streamSimple(model, context, { sessionId, parentSessionId: "main", cwd: agentDir }).result();
+	assert.equal(answer.stopReason, "error");
+	assert.match(answer.errorMessage, /Tools are not available/);
+	assert.ok(!answer.content.some((block) => block.type === "toolCall"));
+	assert.equal(queries.at(-1).closed, true);
+	const { hooks, mcpServers } = queries.at(-1).options;
+	assert.equal((await hooks.PreToolUse[0].hooks[0]()).hookSpecificOutput.permissionDecision, "deny");
+	const denied = await withToolClient(mcpServers["custom-tools"], (client) =>
+		client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+	assert.equal(denied.isError, true, "the exposed schema has no executable handler on side turns");
+}
+console.log("ok   one-off side requests and /btw reject tool attempts without parking");
 
 // OMP converts the hidden capture message to developer + agent attribution.
 // The same pasted text in an ordinary user turn must reach Claude unchanged.
@@ -246,7 +477,20 @@ assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 const warmEmpty = await run([success("")], context, { maxTokens: 1 });
 assert.equal(warmEmpty.stopReason, "error");
 assert.match(warmEmpty.errorMessage, /cache-refresh usage/);
-console.log("ok   cache refresh propagates SDK failure, overage and absent usage");
+const warmStart = { type: "stream_event", event: { type: "message_start", message: { usage: {
+	input_tokens: 2, cache_read_input_tokens: 100, cache_creation_input_tokens: 1000, output_tokens: 1,
+} } } };
+const rewrite = await run([warmStart, success("")], context, { maxTokens: 1 });
+assert.equal(rewrite.stopReason, "stop");
+assert.equal(rewrite.usage.cacheRead, 100);
+assert.equal(rewrite.usage.cacheWrite, 1000, "a rewrite cannot be reported as a cache hit");
+const lateOverage = await run([warmStart, overage, success("must not continue")], context, { maxTokens: 1 });
+assert.equal(lateOverage.stopReason, "error");
+assert.match(lateOverage.errorMessage, /Extra Usage/);
+assert.deepEqual(queries.at(-1).delivered, ["stream_event", "rate_limit_event"]);
+const warmEof = await run([warmStart], context, { maxTokens: 1 });
+assert.match(warmEof.errorMessage, /terminal result/);
+console.log("ok   cache refreshes report real writes and propagate early and late billing stops");
 
 const ask = parent.extensions[0].tools.get("AskClaude").definition;
 assert.equal(ask.approval, "read");
@@ -255,6 +499,38 @@ const askContext = {
 	model: { provider: "openai-codex" },
 	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
 };
+{
+	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
+	const before = queries.length;
+	const preAborted = await invoke(AbortSignal.abort());
+	assert.equal(preAborted.details.error, true);
+	assert.match(preAborted.content[0].text, /cancelled/i);
+	assert.equal(queries.length, before, "a pre-aborted delegation never opens a query");
+
+	const partial = { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "PARTIAL WORK" } } };
+	for (const batch of [[], [partial]]) {
+		const waiting = Promise.withResolvers();
+		messages = async function* (closed) {
+			yield* batch;
+			waiting.resolve();
+			await closed;
+		};
+		const controller = new AbortController();
+		const answer = invoke(controller.signal);
+		await waiting.promise;
+		controller.abort();
+		assert.equal(queries.at(-1).closed, true, "abort closes the stuck iterator without waiting on interrupt");
+		const result = await answer;
+		assert.equal(result.details.error, true);
+		assert.match(result.content[0].text, /cancelled/i);
+		assert.doesNotMatch(result.content[0].text, /PARTIAL WORK/);
+	}
+	messages = [partial];
+	const incomplete = await invoke(undefined);
+	assert.equal(incomplete.details.error, true);
+	assert.match(incomplete.content[0].text, /terminal result/);
+}
+console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, and rejects partial EOF");
 messages = [success("read-only answer")];
 const defaultRead = await ask.execute("read", { prompt: "test", isolated: true }, undefined, undefined, askContext);
 assert.equal(defaultRead.details.error, undefined);
@@ -309,9 +585,9 @@ console.log("ok   delegated MCP reader resolves skills, references and rules and
 
 // Shared delegations must select the mirror belonging to their actual OMP session,
 // even when two branches have the same message count and use the same working dir.
-__test.setSharedSession({ sessionId: "legacy-wrong-mirror", cursor: 1, cwd: askContext.cwd }, "askclaude");
-for (const [sessionId, mirror] of [["omp-a", "mirror-a"], ["omp-b", "mirror-b"]]) {
-	__test.setSharedSession({ sessionId: mirror, cursor: 1, cwd: askContext.cwd }, `askclaude:${sessionId}`);
+const { sessionPath: askMirrorPath } = await import("../src/session-extend.ts");
+const askMirrors = new Set();
+for (const sessionId of ["omp-a", "omp-b"]) {
 	const sharedContext = {
 		...askContext,
 		getSystemPrompt: () => [],
@@ -323,13 +599,26 @@ for (const [sessionId, mirror] of [["omp-a", "mirror-a"], ["omp-b", "mirror-b"]]
 			}],
 		},
 	};
+	const invoke = () => ask.execute(`shared-${sessionId}`, { prompt: "test", isolated: false }, undefined, undefined, sharedContext);
 	messages = [success(`answer for ${sessionId}`)];
-	const result = await ask.execute(`shared-${sessionId}`, { prompt: "test", isolated: false }, undefined, undefined, sharedContext);
-	assert.equal(result.details.error, undefined, JSON.stringify(result));
-	assert.equal(queries.at(-1).options.resume, mirror);
+	assert.equal((await invoke()).details.error, undefined);
+	const mirror = queries.at(-1).options.resume;
+	assert.ok(mirror && !askMirrors.has(mirror));
+	askMirrors.add(mirror);
+	const file = askMirrorPath(mirror, askContext.cwd);
+	assert.match(readFileSync(file, "utf8"), new RegExp(`history for ${sessionId}`));
 	assert.equal(queries.at(-1).options.forkSession, true);
+	rmSync(file);
+	assert.equal((await invoke()).details.error, undefined);
+	assert.match(readFileSync(askMirrorPath(queries.at(-1).options.resume, askContext.cwd), "utf8"), new RegExp(`history for ${sessionId}`));
+	const current = askMirrorPath(queries.at(-1).options.resume, askContext.cwd);
+	rmSync(current);
+	mkdirSync(current);
+	const failed = await invoke();
+	assert.equal(failed.details.error, true, "unexpected mirror I/O failures are not treated as absence");
+	assert.match(failed.content[0].text, /not a regular file/);
 }
-console.log("ok   non-isolated delegations select separate mirrors for distinct OMP sessions");
+console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
 
 // After a large cache write, tool results are held until the write is readable, so the
 // request they trigger reads it instead of writing it again. The steer still goes first,
@@ -401,4 +690,36 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	assert.equal(__test.getSharedSession("omp-main:side:one-off"), null, "a one-off side request drops its mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
+
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const options = { sessionId: "lifecycle-main", cwd };
+	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
+	const priorEnv = process.env.OCB_FIXTURE_VALUE;
+	let main;
+	try {
+		process.env.OCB_FIXTURE_VALUE = "before";
+		await run([success("ready")], eligible, options);
+		main = sessionPath(queries.at(-1).options.resume, cwd);
+		process.env.OCB_FIXTURE_VALUE = "after";
+		const refreshed = await run([warmStart, success("")], eligible, { ...options, maxTokens: 1 });
+		assert.equal(refreshed.stopReason, "stop");
+		assert.equal(queries.at(-1).options.env.OCB_FIXTURE_VALUE, "after", "warm recipes don't keep a child environment snapshot");
+	} finally {
+		if (priorEnv === undefined) delete process.env.OCB_FIXTURE_VALUE;
+		else process.env.OCB_FIXTURE_VALUE = priorEnv;
+	}
+	const side = __test.getSharedSession("omp-main:side:conversation:btw:q1:0");
+	assert.ok(side);
+	const sideFile = sessionPath(side.sessionId, side.cwd);
+	for (const handler of parent.extensions[0].handlers.get("session_switch")) await handler({ type: "session_switch", reason: "new" }, {});
+	assert.equal(existsSync(main), true, "ordinary mirrors are retained");
+	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
+	const before = queries.length;
+	const stale = await run([success("never requested")], eligible, { ...options, maxTokens: 1 });
+	assert.match(stale.errorMessage, /nothing to keep warm/);
+	assert.equal(queries.length, before, "a late replay after teardown must not spawn a fresh Claude turn");
+}
+console.log("ok   session switches evict warm recipes, drop side mirrors and retain ordinary mirrors");
 auth.close();

@@ -1,14 +1,12 @@
-// Query state: QueryContext class + context stack.
-//
-// All per-query and per-turn mutable state lives here. Reentrant queries
-// (subagents) push the parent context onto a stack and get a fresh instance.
-// Adding a new field = one property on the class.
+// All per-query and per-turn mutable state lives here. Each started provider
+// query owns a fresh context; a tool-result callback uses the same context.
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
 import type { AssistantMessage, AssistantMessageEventStream, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
+import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 
 export interface PendingToolCall {
 	toolName: string;
@@ -29,6 +27,12 @@ export class QueryContext {
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
+	/** The tool round feeding this OMP stream, kept even after message_start. */
+	deliveredToolIds?: readonly string[];
+	rateLimitStop?: SDKRateLimitInfo;
+	toolsDisabled = false;
+	/** Tool requests that must end locally and never wait for OMP results. */
+	terminalToolTurn = false;
 	nextHandlerIdx = 0;
 	deferredUserMessages: string[] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
@@ -71,31 +75,4 @@ export class QueryContext {
 		// turnToolCallIds and nextHandlerIdx are NOT reset — they persist across
 		// tool-result delivery callbacks within the same assistant message.
 	}
-}
-
-let _ctx = new QueryContext();
-const contextStack: QueryContext[] = [];
-
-export function ctx(): QueryContext { return _ctx; }
-
-export function stackDepth(): number { return contextStack.length; }
-
-export function pushContext(): void {
-	if (!_ctx.activeQuery) throw new Error("pushContext() called with no active query");
-	contextStack.push(_ctx);
-	_ctx = new QueryContext();
-}
-
-export function popContext(): void {
-	if (contextStack.length === 0) throw new Error("popContext() called with empty stack");
-	const parent = contextStack[contextStack.length - 1];
-	parent.deferredUserMessages.push(..._ctx.deferredUserMessages);
-	_ctx = contextStack.pop()!;
-}
-
-// Test-only: drop all state so test files can start from a clean module.
-// Not called from production.
-export function resetStack(): void {
-	_ctx = new QueryContext();
-	contextStack.length = 0;
 }

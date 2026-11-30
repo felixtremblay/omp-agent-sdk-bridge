@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-	buildUsageReport, emptyUsageState, loadUsageState, recordAccount, recordRateLimit, saveUsageState, soonestPlanResetMs,
+	buildUsageReport, emptyUsageState, loadUsageState, recordAccount, recordRateLimit,
 } from "../src/usage-report.ts";
 
 const NOW = Date.UTC(2026, 10, 9, 12, 0, 0);
@@ -85,19 +85,18 @@ test("the account label comes from accountInfo, and only for a claude.ai login",
 	assert.equal(buildUsageReport("claude-bridge", state, NOW).metadata.email, "me@example.com (max)");
 });
 
-test("state round-trips through its file, and a missing or broken file reads as empty", () => {
+test("the usage reader skips malformed nested windows without losing valid ones", () => {
 	const dir = mkdtempSync(join(tmpdir(), "ocb-usage-"));
 	try {
-		const path = join(dir, "nested", "usage.json");
+		const path = join(dir, "usage.json");
 		assert.deepEqual(loadUsageState(path), emptyUsageState());
 		const state = emptyUsageState();
 		recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.3, resetsAt: inHours(10) }, NOW);
 		recordAccount(state, { email: "me@example.com", subscriptionType: "pro" });
-		saveUsageState(path, state);
+		writeFileSync(path, JSON.stringify({ ...state, windows: { ...state.windows, five_hour: null, overage: { utilization: "99%", seenAt: 1 } } }));
 		assert.deepEqual(loadUsageState(path), state);
-		const raw = readFileSync(path, "utf8");
-		assert.ok(!/token|key|secret/i.test(raw), "nothing credential-like is stored");
-		saveUsageState(path, /** @type {any} */ ({ windows: "nope" }));
+		assert.equal(buildUsageReport("claude-bridge", loadUsageState(path), NOW).limits[0].amount.usedFraction, 0.3);
+		writeFileSync(path, "{");
 		assert.deepEqual(loadUsageState(path), emptyUsageState());
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -136,18 +135,4 @@ test("initial labels, plan updates, email casing and partial accountInfo do not 
 	recordAccount(state, { subscriptionType: "pro" });
 	assert.equal(state.account.email, "ME@example.com");
 	assert.equal(buildUsageReport("claude-bridge", state, NOW).limits[0].amount.usedFraction, 0.3);
-});
-
-test("soonestPlanResetMs returns the soonest future reset among exhausted windows", () => {
-	const state = emptyUsageState();
-	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 1.11, resetsAt: inHours(0.8), status: "rejected" }, NOW);
-	recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.83, resetsAt: inHours(30) }, NOW);
-	assert.equal(soonestPlanResetMs(state, NOW), inHours(0.8) * 1000);
-});
-
-test("soonestPlanResetMs ignores healthy windows and resets already past", () => {
-	const state = emptyUsageState();
-	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 1, resetsAt: inHours(-1), status: "rejected" }, NOW);
-	recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.5, resetsAt: inHours(30) }, NOW);
-	assert.equal(soonestPlanResetMs(state, NOW), undefined);
 });
