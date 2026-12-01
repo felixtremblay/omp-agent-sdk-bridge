@@ -2195,4 +2195,88 @@ console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round"
 }
 console.log("ok   MCP replacements keep distinct arguments and native Read still maps its alias");
 
+{
+	// OMP 19.4+ stamps thinking.duration on both the provider's stream and its
+	// leaked-thinking wrapper; because the wrapper starts timing on the first
+	// delta rather than thinking_start, the retained message carries a different
+	// duration than finishToolBatch / query completion saw.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const options = { sessionId: "thinking-duration-drift", cwd: agentDir };
+	const firstPrompt = { role: "user", content: "Check the fixture.", timestamp: 1 };
+	const toolResult = (id, text) => ({ role: "toolResult", toolCallId: id, toolName: "read", content: [{ type: "text", text }], isError: false, timestamp: 3 });
+	const before = queries.length;
+	const delivered = [];
+	messages = async function* (closed) {
+		for (const event of [
+			{ type: "message_start", message: { id: "msg_dur", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Inspecting." } },
+			{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_dur" } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_dur", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "a.txt", i: "Read a.txt" }) } },
+			{ type: "content_block_stop", index: 1 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 20 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		const { options: qOpts } = queries.at(-1);
+		const res = await Promise.race([
+			withToolClient(qOpts.mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "read", arguments: { path: "a.txt", i: "Read a.txt" } }, undefined, { signal: AbortSignal.timeout(2000) })),
+			closed.then(() => ({ closed: true })),
+		]);
+		if (res.closed) return;
+		delivered.push(res.content[0]?.text);
+		for (const event of [
+			{ type: "message_start", message: { id: "msg_dur_2", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Done reading." } },
+			{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_dur_2" } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Read ok." } },
+			{ type: "content_block_stop", index: 1 },
+			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 20 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		yield success("Read ok.");
+	};
+	const call = await registered.streamSimple(model, { ...context, messages: [firstPrompt] }, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	const parked = queries.at(-1);
+	const reTimedCall = {
+		...call,
+		content: call.content.map((block) =>
+			block.type === "thinking" ? { ...block, duration: 5 }
+				: block.type === "toolCall" ? { ...block, index: 1, intent: "Read a.txt" } : block
+		),
+	};
+	const doneStream = registered.streamSimple(model, {
+		...context,
+		messages: [firstPrompt, reTimedCall, toolResult("toolu_dur", "file contents")],
+	}, options);
+	assert.equal(parked.closed, false, "thinking.duration drift must not retire the live tool query");
+	const done = await doneStream.result();
+	assert.equal(queries.length, before + 1, "tool result stays in-query instead of rebuilding");
+	assert.deepEqual(delivered, ["file contents"]);
+	assert.equal(done.stopReason, "stop");
+
+	// Next user turn after a stop turn whose thinking.duration drifted must also reuse, not rebuild.
+	const mirrorId = parked.options.sessionId ?? parked.options.resume;
+	const mirrorFile = sessionPath(mirrorId, options.cwd);
+	writeFileSync(mirrorFile, JSON.stringify({ type: "marker", sessionId: mirrorId, note: "kept-across-thinking-duration" }) + "\n");
+	const reTimedDone = {
+		...done,
+		content: done.content.map((block) => block.type === "thinking" ? { ...block, duration: 7 } : block),
+	};
+	const follow = await run([success("reused")], {
+		...context,
+		messages: [firstPrompt, reTimedCall, toolResult("toolu_dur", "file contents"), reTimedDone, { role: "user", content: "Next?", timestamp: 4 }],
+	}, options);
+	assert.equal(follow.stopReason, "stop");
+	assert.equal(queries.at(-1).options.resume, mirrorId, "follow-up resumes the existing mirror");
+	assert.match(readFileSync(mirrorFile, "utf8"), /kept-across-thinking-duration/, "thinking.duration drift must not rebuild the mirror on follow-up");
+}
+console.log("ok   OMP thinking.duration annotations do not interrupt tool rounds or rebuild mirrors");
+
 auth.close();

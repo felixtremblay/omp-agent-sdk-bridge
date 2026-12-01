@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Keep tool rounds and follow-up turns in the same Claude conversation when OMP adds or re-times non-outbound block metadata such as `thinking.duration` (fixes repeated session rebuilds and cache misses on every tool call in OMP 19.4+).
 - Report the requested OMP model to provider hooks when the initiating session's Claude context window is not yet known.
 - Keep API refusals and raw provider errors out of shared AskClaude history while retaining that an affected tool did not run.
 - After `/move`, AskClaude follows the destination workspace’s settings without gaining permissions beyond those approved when the tool was registered.

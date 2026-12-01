@@ -2,14 +2,34 @@ import { createHash } from "node:crypto";
 import type { Context } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { isProtectedThinking, protectedThinkingModel, thinkingRewriteAt } from "./convert.js";
 
+type Message = Context["messages"][number];
+type ContentBlock = Exclude<Message["content"], string>[number];
+
+/** Keep only fields that change what the bridge sends to Claude, ignoring OMP UI/timing annotations. */
+function outboundBlock(block: ContentBlock): unknown {
+	switch (block.type) {
+		case "text":
+			return { type: "text", text: block.text };
+		case "thinking":
+			return { type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.thinkingSignature || "" };
+		case "redactedThinking":
+			return { type: "redactedThinking", data: block.data };
+		case "toolCall":
+			return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
+		case "image":
+			return { type: "image", data: block.data, mimeType: block.mimeType };
+		default:
+			return block;
+	}
+}
+
 /** Hash outbound content, tool pairing, and metadata that affects replay. */
-export function messageFingerprint(message: Context["messages"][number]): string {
+export function messageFingerprint(message: Message): string {
 	const hash = createHash("sha256");
-	// OMP annotates retained calls with a display intent after dispatch. Only
-	// the call ID, name and arguments affect the next Claude request.
-	const content = message.role === "assistant" ? message.content.map((block) =>
-		block.type === "toolCall" ? { type: block.type, id: block.id, name: block.name, arguments: block.arguments } : block
-	) : message.content;
+	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
+	// intent/index, thinking duration stamped separately by stream wrappers).
+	// Hash only the fields that affect the next Claude request.
+	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
 	hash.update(JSON.stringify([message.role, content]));
 	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));
 	const rewriteAt = thinkingRewriteAt(message);
