@@ -21,7 +21,7 @@ import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.
 import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
-import { firstChangedMessage, isSideConversation, messageFingerprints } from "./side-conversation.js";
+import { firstChangedMessage, isSideConversation, messageFingerprint, messageFingerprints } from "./side-conversation.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext } from "./query-state.js";
 import { makePromptStream, userMessage } from "./prompt-stream.js";
@@ -38,8 +38,8 @@ import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, loadUsageState, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
-import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, readLedger, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
-import { appendLedger, updateUsageState } from "./usage-storage.js";
+import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
+import { appendLedger, readLedger, updateUsageState } from "./usage-storage.js";
 import { instructionReader, INSTRUCTION_READ_TOOL } from "./instruction-reader.js";
 
 // OMP 19.2 replaced pi-tui: `Text` is gone and renderers return rows objects instead.
@@ -618,8 +618,12 @@ async function runCacheWarm(
 			} else if (message.type === "stream_event") {
 				const event = message.event;
 				if (event.type === "message_start" && event.message.usage) {
-					startedAt ??= Date.now();
 					updateUsage(output, event.message.usage as unknown as Record<string, unknown>, model);
+					if (startedAt === undefined) {
+						startedAt = Date.now();
+						// OMP needs a partial to count usage if the refresh is cancelled.
+						stream.push({ type: "start", partial: output });
+					}
 				} else if (event.type === "message_delta" && event.usage && startedAt !== undefined) {
 					updateUsage(output, event.usage as unknown as Record<string, unknown>, model);
 				} else if (event.type === "content_block_start" || event.type === "content_block_delta" || event.type === "message_stop") {
@@ -654,7 +658,6 @@ async function runCacheWarm(
 		}
 		markStreamComplete(stream);
 		if (output.stopReason === "stop") {
-			stream.push({ type: "start", partial: output });
 			stream.push({ type: "done", reason: "stop", message: output });
 		} else {
 			stream.push({ type: "error", reason: output.stopReason === "aborted" ? "aborted" : "error", error: output });
@@ -1602,6 +1605,7 @@ async function consumeQuery(
 	const { sdkQuery } = started;
 	let capturedSessionId: string | undefined;
 	let completed = false;
+	const memory = queryCtx.memory;
 
 	for await (const message of sdkQuery) {
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
@@ -1644,11 +1648,11 @@ async function consumeQuery(
 					updateUsage(queryCtx.turnOutput, message.usage as unknown as Record<string, unknown>, model);
 				}
 			}
-			// A result ends a turn, not necessarily the query: a steer not yet taken in
-			// starts another turn. Otherwise close the input so Claude Code exits.
+			// A result ends a turn, not necessarily the query: a queued steer or a
+			// later prompt in a nonpersistent conversation still needs open input.
 			const moreInput = queryCtx.pendingSteerUuids.size > 0 ||
 				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
-			if (isErrorResult(message) || !moreInput) queryCtx.promptStream?.end();
+			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				queryCtx.resultError = resultErrorText(message);
 				debug(`consumeQuery: error result (${message.subtype})`);
@@ -1694,6 +1698,14 @@ async function consumeQuery(
 					queryCtx.streamedStop = false;
 					queryCtx.replacementPrefix = undefined;
 				}
+				if (completed && memory && !queryCtx.resultError && !queryCtx.deferredUserMessages.length) {
+					memory.history.push(messageFingerprint(queryCtx.turnOutput));
+					memory.idle = true;
+					memory.setSignal(undefined);
+					finalizeCurrentStream(queryCtx, reason);
+				} else if (completed && memory) {
+					queryCtx.promptStream?.end();
+				}
 				break;
 			case "user":
 				break; // SDK echo of user prompt — not needed
@@ -1706,7 +1718,8 @@ async function consumeQuery(
 			break;
 		}
 	}
-	if (!completed && !wasAborted() && !queryCtx.extraUsageBlocked && !queryCtx.terminalToolTurn && !queryCtx.resultError) {
+	if ((!completed || (memory && !memory.idle && queryCtx.currentPiStream)) && !wasAborted() &&
+		!queryCtx.extraUsageBlocked && !queryCtx.terminalToolTurn && !queryCtx.resultError) {
 		queryCtx.resultError = INCOMPLETE_STREAM;
 	}
 
@@ -1911,6 +1924,11 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		claimCurrentPiStream(stream, "tool-result", resultCtx);
 		resultCtx.resetTurnState(model);
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
+		if (resultCtx.memory) {
+			const { history, setSignal } = resultCtx.memory;
+			for (let i = history.length; i < context.messages.length; i++) history.push(messageFingerprint(context.messages[i]));
+			setSignal(options?.signal);
+		}
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
 		// A message the user sent while the tool ran (OMP appends it after the tool
 		// results). It is written into Claude Code's open input *before* the tool
@@ -1945,6 +1963,37 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	}
 	pendingToolRecoveries.delete(sessionKey);
 
+	const cwd = options?.cwd ?? process.cwd();
+	const promptParts = extractOmpPromptParts(context.systemPrompt);
+	const thinking = planThinking(model, options ?? {});
+	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest
+		? createHash("sha256").update(JSON.stringify([
+			model.id, cwd, choice === "none", thinking, promptParts, context.tools, providerSettings,
+		])).digest("hex") : undefined;
+	if (memoryKey) {
+		for (const active of activeQueryContexts) {
+			const memory = active.memory;
+			if (active.sessionKey !== sessionKey || !memory?.idle || active.aborted) continue;
+			if (memory.requestKey === memoryKey && lastMsgRole === "user" &&
+				historyRewriteAt <= active.historyRewriteAt && context.messages.length === memory.history.length + 1 &&
+				firstChangedMessage(memory.history, context.messages, memory.history.length) === undefined) {
+				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
+				if (!content) throw new Error("claude-bridge: continuation has no user prompt.");
+				memory.idle = false;
+				memory.history.push(messageFingerprint(lastMsg));
+				claimCurrentPiStream(stream, "memory-follow-up", active);
+				active.resetTurnState(model);
+				active.deliveredToolIds = undefined;
+				active.turnToolCallIds = [];
+				active.nextHandlerIdx = 0;
+				memory.setSignal(options?.signal);
+				void active.promptStream!.push(userMessage(content)).catch(() => {});
+				return stream;
+			}
+			active.retire?.();
+		}
+	}
+
 	// --- Fresh query ---
 	if (!sideRequest) discardWarmRecipe(owner);
 	const warmRevision = owner.warmRevision;
@@ -1959,7 +2008,6 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	queryCtx.historyRewriteAt = historyRewriteAt;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, askClaudeToolName);
-	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
 	if (persistent && sideConversation) checkSideConversation(slot, sessionKey, context.messages.slice(0, -1));
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
@@ -1999,9 +2047,8 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		promptText = "[continue]";
 	}
 
-	// The prompt is a long-lived input stream rather than a string, so messages the
-	// user sends mid-turn can be written into the running query (see deliverToolResults).
-	// It is closed once a turn ends with no steer still waiting to be taken in.
+	// Long-lived input carries mid-turn steers, and ordinary follow-ups when
+	// there is no saved transcript to resume.
 	const promptStream = makePromptStream();
 	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
@@ -2009,7 +2056,6 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	queryCtx.toolsDisabled = sideRequest || noTools;
 	const mcpServers = noTools ? undefined : buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
-	const promptParts = extractOmpPromptParts(context.systemPrompt);
 	const forward = forwardSettings(providerSettings.forward);
 	const personaStyle = personaStyleFor(promptParts.personality, forward);
 	// With the persona delivered as the output style, don't append it a second time.
@@ -2017,7 +2063,6 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 
 	const strictMcpConfigEnabled = noTools || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
-	const thinking = planThinking(model as any, options ?? {});
 
 	// cliModel is the id sent to Claude Code (may carry [1m]); model.id is OMP's picker id.
 	const cliModel = cliModelFor(model);
@@ -2096,6 +2141,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 	queryCtx.mirrorSessionId = mirrorId;
 	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
 	const { sdkQuery, ready } = started;
+	let turnSignal: AbortSignal | undefined;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
 	const canWarm = persistent && !sideRequest && !syncResult.preserveSharedSession && !owner.warmBlocked.has(sessionKey);
@@ -2126,7 +2172,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		tornDown = true;
 		owner.stopQueries.delete(onAbort);
 		activeQueryContexts.delete(queryCtx);
-		options?.signal?.removeEventListener("abort", onAbort);
+		setSignal(undefined);
 		turnMeter.close();
 		try { (queryCtx.activeQuery as Query | null)?.close(); } catch {}
 		for (const pending of queryCtx.pendingToolCalls.values()) {
@@ -2160,11 +2206,17 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		abortCtx.pendingResults.clear();
 		requestAbort();
 	};
-	owner.stopQueries.add(onAbort);
-	if (options?.signal) {
-		if (options.signal.aborted) onAbort();
-		else options.signal.addEventListener("abort", onAbort, { once: true });
+	const setSignal = (signal: AbortSignal | undefined) => {
+		turnSignal?.removeEventListener("abort", onAbort);
+		turnSignal = signal;
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
+	};
+	if (memoryKey) {
+		queryCtx.memory = { requestKey: memoryKey, history: messageFingerprints(context.messages), idle: false, setSignal };
 	}
+	owner.stopQueries.add(onAbort);
+	setSignal(options?.signal);
 
 	const stopForExtraUsage = () => {
 		debug("provider: request billed to Extra Usage; stopping query (allowExtraUsage=false)");
@@ -2183,7 +2235,7 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, aborted=${wasAborted}`);
 
 			// --- Abort detection in normal completion path ---
-			if (wasAborted || options?.signal?.aborted || epoch !== owner.epoch) {
+			if (wasAborted || epoch !== owner.epoch) {
 				if (epoch === owner.epoch && slot.s?.sessionId === queryCtx.mirrorSessionId) {
 					slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 				}
@@ -2288,9 +2340,9 @@ function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStr
 		})
 		.catch((error) => {
 			if (retired) return;
-			debug(`provider: query error, model=${cliModel}, aborted=${Boolean(options?.signal?.aborted)}`);
+			debug(`provider: query error, model=${cliModel}, aborted=${wasAborted}`);
 			const sessionEnded = epoch !== owner.epoch;
-			const aborted = sessionEnded || wasAborted || Boolean(options?.signal?.aborted);
+			const aborted = sessionEnded || wasAborted;
 			if (!sessionEnded && slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 			}
@@ -2637,6 +2689,9 @@ export default async function (pi: ExtensionAPI) {
 	// through the isolated one-shot path.)
 	const markRebuild = (event: string) => {
 		discardWarmRecipe(owner);
+		for (const active of owner.activeQueryContexts) {
+			if (active.memory?.idle) active.retire?.();
+		}
 		const { sessions, lastCalls, rewrittenSessions } = owner;
 		for (const [key, state] of sessions) {
 			debug(`${event}: marking needsRebuild on ${key} (${state.sessionId.slice(0, 8)})`);
@@ -2649,7 +2704,8 @@ export default async function (pi: ExtensionAPI) {
 		if (ctx.model?.provider !== PROVIDER_ID || event.action === "compact") return undefined;
 		const recipe = ctx.sessionManager?.getSessionFile() ? readyWarmRecipe(owner, ctx.model) : undefined;
 		if (!recipe || event.method === "prewarm") return event.action === "warm" ? { action: "stop" } : undefined;
-		const action = subscriptionWarmingAction(event, providerSettings.cacheWarming !== "omp" && recipe.onSubscription);
+		const action = subscriptionWarmingAction(event,
+			ctx.isIdle() && providerSettings.cacheWarming !== "omp" && recipe.onSubscription);
 		debug(`cache-warm decision: omp=${event.action} bridge=${action ?? "-"} p=${event.continuationProbability} miss=$${event.missCost.toFixed(4)} warm=$${event.warmCost.toFixed(4)}`);
 		return action ? { action } : undefined;
 	});
