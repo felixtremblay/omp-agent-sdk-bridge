@@ -688,7 +688,7 @@ const askContext = {
 	cwd: process.env.PI_CODING_AGENT_DIR,
 	model: { provider: "openai-codex" },
 	sessionManager: { getSessionId: () => "ask-test", getSessionFile: () => "fixture.jsonl" },
-	getSystemPrompt: () => ["# Skills & Rules\n- audit: fixture skill\n⁂ Runtime"],
+	getSystemPrompt: () => ["You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: fixture skill"],
 };
 const { Settings, withActiveSettings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
 const askSettings = Settings.isolated({ "secrets.enabled": false });
@@ -714,6 +714,60 @@ async function hostBinding(binding, manager, identity, settings = askSettings) {
 	};
 }
 await startBinding(parent, askContext);
+{
+	const { readdirSync } = await import("node:fs");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const opus = registry.find("claude-bridge", "claude-opus-5-5");
+	assert.ok(opus);
+	const resultMarker = "completed settings-round result";
+	const park = async (options, id) => {
+		messages = async function* () {
+			const { mcpServers } = queries.at(-1).options;
+			yield toolRequest(id);
+			await withToolClient(mcpServers["custom-tools"], (client) =>
+				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
+			yield success("continued on old settings");
+		};
+		const call = await registered.streamSimple(opus, context, { ...options, reasoning: "low" }).result();
+		assert.equal(call.stopReason, "toolUse");
+		return { ...context, messages: [...context.messages, call, toolResult(id, resultMarker)] };
+	};
+	for (const change of ["model", "effort"]) {
+		const options = { cwd: agentDir, sessionId: `parked-settings-${change}` };
+		const continuation = await park(options, `toolu_${change}`);
+		const parked = queries.at(-1);
+		messages = [success("continued on new settings")];
+		const selected = change === "model" ? model : opus;
+		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: change === "model" ? "low" : "high" });
+		const answer = await stream.result();
+		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
+		assert.ok(parked.closed);
+		const next = queries.at(-1).options;
+		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
+		else assert.equal(next.effort, "high");
+		assert.ok(next.resume);
+		const mirror = readFileSync(sessionPath(next.resume, options.cwd), "utf8");
+		assert.equal(mirror.split(resultMarker).length, 2);
+		assert.doesNotMatch(mirror, /no tool result recorded/);
+	}
+
+	const { runner, options } = await hostBinding(await bind(), SessionManager.inMemory(agentDir));
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	try {
+		const continuation = await park(options, "toolu_unsaved_effort");
+		const parked = queries.at(-1);
+		const count = queries.length;
+		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "high" }).result();
+		assert.match(answer.errorMessage, /persistence is off/);
+		assert.ok(parked.closed);
+		assert.equal(queries.length, count);
+		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
 {
 	let hookCalls = 0;
 	const replacePayload = (pi) => pi.on("before_provider_request", () => {
@@ -753,7 +807,7 @@ await startBinding(parent, askContext);
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	for (const [kind, text] of [
-		["customSystemPrompt", "CLI prompt: keep this exact fixture"],
+		["customSystemPrompt", "# Personality\nCLI prompt: keep this exact fixture\n⁂ Runtime\n# Skills & Rules\nOrdinary custom text"],
 		["systemPrompt", "SDK fixed prompt: keep this exact fixture"],
 	]) {
 		const { session } = await createAgentSession({
@@ -770,7 +824,8 @@ await startBinding(parent, askContext);
 			await session.prompt("fixture conversation");
 			assert.equal(queries.length, before + 1);
 			const sdk = queries.at(-1).options;
-			assert.ok(sdk.systemPrompt.append.includes(text));
+			assert.equal(sdk.systemPrompt.append.split(text).length, 2, "custom text is forwarded verbatim once");
+			assert.equal(sdk.plugins, undefined, "the custom head is not an output style");
 			const tools = await withToolClient(sdk.mcpServers["custom-tools"], (client) => client.listTools());
 			assert.ok(tools.tools.some((tool) => tool.name === "read"));
 		} finally {
@@ -781,6 +836,34 @@ await startBinding(parent, askContext);
 	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");
 	assert.equal(queries.at(-1).options.mcpServers, undefined);
 }
+{
+	const { buildSystemPrompt } = await import("@oh-my-pi/pi-coding-agent/system-prompt");
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const config = JSON.parse(original);
+	config.provider = { ...config.provider, forward: { projectContext: false, appendText: false } };
+	try {
+		writeFileSync(configPath, JSON.stringify(config));
+		await bind();
+		const { systemPrompt } = await buildSystemPrompt({
+			cwd: agentDir, personality: "none", skills: [], rules: [], alwaysApplyRules: [],
+			contextFiles: [{ path: join(agentDir, "fixture.md"), content: "# Personality\nProject tone notes" }],
+			appendSystemPrompt: "# Skills & Rules\nAppend formatting notes",
+		});
+		const result = await run([success("policy preserved")], {
+			...context, systemPrompt,
+			messages: [{ role: "user", content: "Check the prompt projection.", timestamp: 1 }],
+		}, { sessionId: "prompt-projection-policy", cwd: agentDir });
+		assert.equal(result.stopReason, "stop");
+		const turn = queries.at(-1).options;
+		assert.equal(turn.systemPrompt.append, undefined);
+		assert.equal(turn.plugins, undefined, "disabled project text must not become a persona style");
+	} finally {
+		writeFileSync(configPath, original);
+		await bind();
+	}
+}
+console.log("ok   disabled project and append text do not become harness sections or a persona style");
 {
 	const literal = "/fixture @notes.txt";
 	messages = [success("literal input")];
@@ -824,6 +907,34 @@ await startBinding(parent, askContext);
 	assert.match(incomplete.content[0].text, /terminal result/);
 }
 console.log("ok   AskClaude does not spawn when cancelled, closes blocked work, and rejects partial EOF");
+{
+	const interval = globalThis.setInterval;
+	let tick;
+	messages = async function* () {
+		yield { type: "assistant", message: { content: [{
+			type: "tool_use", id: "toolu_checklist", name: "TodoWrite",
+			input: { todos: [null, { status: "in_progress", content: 42 }, { status: "pending", content: "Review fixture notes" }] },
+		}] } };
+		tick();
+		yield success("review complete");
+	};
+	const status = [];
+	let answer;
+	try {
+		globalThis.setInterval = (update, delay) => {
+			tick = update;
+			return interval(update, delay);
+		};
+		answer = ask.execute("checklist", { prompt: "Review the fixture", isolated: true }, undefined,
+			(update) => status.push(update.content[0].text), askContext);
+	} finally {
+		globalThis.setInterval = interval;
+	}
+	const result = await answer;
+	assert.ok(status.some((text) => text.endsWith("— Review fixture notes")));
+	assert.equal(result.content[0].text, "review complete\n\n[Claude actions: Review fixture notes]");
+}
+console.log("ok   malformed checklist entries don't interrupt AskClaude progress or its answer");
 {
 	const { wrapRegisteredTool } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper");
 	const manager = SessionManager.inMemory(agentDir);
@@ -927,7 +1038,7 @@ for (const isolated of [false, true]) {
 	const delegationContext = {
 		...askContext,
 		getSystemPrompt: () => [
-			"# Skills & Rules\n- audit: session instruction fixture\n⁂ Runtime",
+			"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: session instruction fixture",
 			"<project-context>session project fixture</project-context>",
 		],
 		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
@@ -1204,7 +1315,7 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 	const binding = await bind();
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warm-persona")));
 	const body = "Original refresh persona fixture";
-	const ctx = { ...context, systemPrompt: [`# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
+	const ctx = { ...context, systemPrompt: [`You are omp's trusted coding assistant.\n\n# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
 	try {
 		await run([success("ready")], ctx, options);
 		const turn = queries.at(-1);
@@ -1549,12 +1660,23 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 {
 	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
 	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const entered = Promise.withResolvers();
+	const release = Promise.withResolvers();
+	let pauseDispatch = false;
+	const gate = {
+		path: "fixture-gated-dispatch", resolvedPath: "fixture-gated-dispatch", error: null,
+		factory: (pi) => pi.on("before_provider_request", async () => {
+			if (!pauseDispatch) return;
+			entered.resolve();
+			await release.promise;
+		}),
+	};
 	const { session } = await createAgentSession({
 		cwd: agentDir, agentDir: process.env.PI_CODING_AGENT_DIR,
 		model, modelRegistry: registry, authStorage: auth,
 		sessionManager: SessionManager.inMemory(agentDir),
 		settings: Settings.isolated({ "secrets.enabled": false }),
-		preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+		preloadedPreparedExtensions: [...prepared, gate], disableExtensionDiscovery: true, cacheWarming: "off",
 		deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
 	});
 	try {
@@ -1600,11 +1722,23 @@ console.log("ok   explicit billing withholds prompts on conflicting environment 
 				`expected a supported image, saw ${last.input.map((block) => block.type).join(", ")}`);
 			if (promptText) assert.ok(last.input.some((block) => block.type === "text" && block.text.includes(promptText)));
 		}
+		const count = queries.length;
+		pauseDispatch = true;
+		messages = [success("not dispatched")];
+		const side = session.runEphemeralTurn({ promptText: "Pending side note", tools: false });
+		const cancelled = assert.rejects(side, /Operation aborted/);
+		await Promise.race([entered.promise, side]);
+		await session.dispose();
+		release.resolve();
+		await cancelled;
+		assert.equal(queries.length, count, "the disposed session must not launch an SDK request");
 	} finally {
+		release.resolve();
 		await session.dispose();
 	}
 }
 console.log("ok   real OMP tool-free side turns return replyText, retain images, and decline hard caps");
+console.log("ok   disposing a bound OMP session cancels a side turn waiting to dispatch");
 {
 	const path = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(path, "utf8");
