@@ -30,8 +30,8 @@ test("default billing is inherit: Claude Code's auth methods are never removed u
 test("authRouteNotice names variables that would bypass the Claude login, ignoring Anthropic's own URL", () => {
 	assert.equal(authRouteNotice({}), undefined);
 	assert.equal(authRouteNotice({ ANTHROPIC_BASE_URL: "https://api.anthropic.com" }), undefined);
-	assert.match(authRouteNotice({ ANTHROPIC_API_KEY: "sk" }), /ANTHROPIC_API_KEY is set/);
-	assert.match(authRouteNotice({ ANTHROPIC_BASE_URL: "http://localhost:8080", CLAUDE_CODE_USE_VERTEX: "1" }), /ANTHROPIC_BASE_URL, CLAUDE_CODE_USE_VERTEX are set/);
+	assert.match(authRouteNotice({ ANTHROPIC_API_KEY: "sk" }), /ANTHROPIC_API_KEY may route/);
+	assert.match(authRouteNotice({ ANTHROPIC_BASE_URL: "http://localhost:8080", CLAUDE_CODE_USE_VERTEX: "1" }), /ANTHROPIC_BASE_URL, CLAUDE_CODE_USE_VERTEX may route/);
 	assert.doesNotMatch(authRouteNotice({ ANTHROPIC_API_KEY: "sk-secret" }), /sk-secret/, "never echoes values");
 });
 
@@ -211,17 +211,6 @@ test("shortPath shortens Windows and POSIX paths", () => {
 	assert.equal(shortPath("C:\\proj\\src\\a.ts", "C:\\proj"), "src/a.ts");
 	assert.equal(shortPath("/home/me/proj/src/a.ts", "/home/me/proj"), "src/a.ts");
 	assert.equal(shortPath("D:\\x\\y\\z\\w.ts", "C:\\proj"), "z/w.ts");
-});
-
-// --- stable mirror ids ---
-
-import { mirrorIdFor } from "../src/session-id.ts";
-
-test("mirror ids are stable per OMP session, distinct across sessions, and UUID-shaped", () => {
-	const a = mirrorIdFor("01a19bba-ebc0-7660-9e71-2c90eadad93e");
-	assert.equal(a, mirrorIdFor("01a19bba-ebc0-7660-9e71-2c90eadad93e"));
-	assert.notEqual(a, mirrorIdFor("another-session"));
-	assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 });
 
 // --- OMP persona as Claude Code output style ---

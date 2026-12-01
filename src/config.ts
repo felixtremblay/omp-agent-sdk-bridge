@@ -72,13 +72,6 @@ export interface Config {
 		 * writes cost 2x input against 1.25x for 5m; reads cost the same.
 		 */
 		promptCacheTtl?: PromptCacheTtl;
-		/**
-		 * How OMP's cache warmer decides idle refreshes for Claude turns on your Claude login.
-		 * "subscription" (default): refresh whenever the expected saving beats the refresh,
-		 * since OMP's $0.05 floor measures money a plan doesn't bill. "omp": OMP's own rule.
-		 * On an API key, OMP's rule always applies.
-		 */
-		cacheWarming?: "subscription" | "omp";
 		/** Path to the claude binary when the SDK's bundled one can't run. */
 		pathToClaudeCodeExecutable?: string;
 	};
@@ -88,14 +81,21 @@ const BILLING_MODES = new Set(["subscription", "apiKey", "inherit"]);
 const CACHE_TTLS = new Set(["5m", "1h", "default"]);
 const WINDOW_MODES = new Set(["auto", "1m", "200k"]);
 const ASK_MODES = new Set(["read", "none", "full"]);
+const FORWARD_KEYS = ["personality", "skills", "projectContext", "appendText"] as const;
+
+function isSection(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 export function tryParseJson(path: string): Partial<Config> {
 	if (!existsSync(path)) return {};
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf-8"));
-		return parsed && typeof parsed === "object" ? parsed : {};
-	} catch (e) {
-		console.error(`claude-bridge: failed to parse ${path}: ${e}`);
+		if (isSection(parsed)) return parsed;
+		console.error(`claude-bridge: invalid config in ${path}: expected an object, using defaults`);
+		return {};
+	} catch {
+		console.error(`claude-bridge: could not read or parse config in ${path}, using defaults`);
 		return {};
 	}
 }
@@ -104,9 +104,37 @@ export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
 
-/** Validate enum values and fail closed on malformed billing and permission guards. */
+/** Validate config before its values reach registration, billing or forwarding. */
 export function validateConfig(config: Config, warn: (msg: string) => void = console.error): Config {
-	const p = config.provider ?? {};
+	const p = config.provider === undefined || isSection(config.provider) ? config.provider ?? {} : {};
+	const a = config.askClaude === undefined || isSection(config.askClaude) ? config.askClaude ?? {} : {};
+	if (config.provider !== undefined && p !== config.provider) warn("claude-bridge: invalid provider: expected an object, using defaults");
+	if (config.askClaude !== undefined && a !== config.askClaude) warn("claude-bridge: invalid askClaude: expected an object, using defaults");
+	for (const key of ["excludeModels", "forceTwoHundredK"] as const) {
+		const value = p[key];
+		if (value !== undefined && !(Array.isArray(value) && value.every((item) => typeof item === "string"))) {
+			warn(`claude-bridge: invalid provider.${key}: expected an array of strings, using default`);
+			delete p[key];
+		}
+	}
+	if (p.pathToClaudeCodeExecutable !== undefined && typeof p.pathToClaudeCodeExecutable !== "string") {
+		warn("claude-bridge: invalid provider.pathToClaudeCodeExecutable: expected a string, using bundled executable");
+		delete p.pathToClaudeCodeExecutable;
+	}
+	for (const [section, settings] of [["provider", p], ["askClaude", a]] as const) {
+		if (settings.forward === undefined) continue;
+		if (!isSection(settings.forward)) {
+			warn(`claude-bridge: invalid ${section}.forward: expected an object, using defaults`);
+			delete settings.forward;
+		} else {
+			for (const key of FORWARD_KEYS) {
+				if (settings.forward[key] !== undefined && typeof settings.forward[key] !== "boolean") {
+					warn(`claude-bridge: invalid ${section}.forward.${key}: expected a boolean, using default`);
+					delete settings.forward[key];
+				}
+			}
+		}
+	}
 	for (const key of ["allowExtraUsage", "claudeHooks", "longContextExtraUsage", "autoMemoryEnabled", "claudeOutputStyle", "strictMcpConfig"] as const) {
 		if (p[key] !== undefined && typeof p[key] !== "boolean") {
 			const fallback = key === "strictMcpConfig";
@@ -115,36 +143,45 @@ export function validateConfig(config: Config, warn: (msg: string) => void = con
 		}
 	}
 	if (p.billing !== undefined && !BILLING_MODES.has(p.billing)) {
-		warn(`claude-bridge: invalid provider.billing "${String(p.billing)}", using "inherit"`);
+		warn('claude-bridge: invalid provider.billing, using "inherit"');
 		delete p.billing;
 	}
 	if (p.contextWindow !== undefined && !WINDOW_MODES.has(p.contextWindow)) {
-		warn(`claude-bridge: invalid provider.contextWindow "${String(p.contextWindow)}", using "auto"`);
+		warn('claude-bridge: invalid provider.contextWindow, using "auto"');
 		delete p.contextWindow;
 	}
 	if (p.personaAs !== undefined && p.personaAs !== "outputStyle" && p.personaAs !== "append") {
-		warn(`claude-bridge: invalid provider.personaAs "${String(p.personaAs)}", using "outputStyle"`);
+		warn('claude-bridge: invalid provider.personaAs, using "outputStyle"');
 		delete p.personaAs;
 	}
 	if (p.promptCacheTtl !== undefined && !CACHE_TTLS.has(p.promptCacheTtl)) {
-		warn(`claude-bridge: invalid provider.promptCacheTtl "${String(p.promptCacheTtl)}", using "5m"`);
+		warn('claude-bridge: invalid provider.promptCacheTtl, using "5m"');
 		delete p.promptCacheTtl;
 	}
-	if (p.cacheWarming !== undefined && p.cacheWarming !== "subscription" && p.cacheWarming !== "omp") {
-		warn(`claude-bridge: invalid provider.cacheWarming "${String(p.cacheWarming)}", using "subscription"`);
-		delete p.cacheWarming;
-	}
 	if (p.plan !== undefined && p.plan !== "pro" && p.plan !== "max") {
-		warn(`claude-bridge: invalid provider.plan "${String(p.plan)}", using "pro"`);
+		warn('claude-bridge: invalid provider.plan, using "pro"');
 		delete p.plan;
 	}
-	const a = config.askClaude ?? {};
+	for (const key of ["name", "label", "description", "defaultModel"] as const) {
+		if (a[key] !== undefined && typeof a[key] !== "string") {
+			warn(`claude-bridge: invalid askClaude.${key}: expected a string, using default`);
+			delete a[key];
+		}
+	}
+	if (a.enabled !== undefined && typeof a.enabled !== "boolean") {
+		warn("claude-bridge: invalid askClaude.enabled: expected a boolean, disabling delegation");
+		a.enabled = false;
+	}
+	if (a.defaultIsolated !== undefined && typeof a.defaultIsolated !== "boolean") {
+		warn("claude-bridge: invalid askClaude.defaultIsolated: expected a boolean, using isolated delegation");
+		a.defaultIsolated = true;
+	}
 	if (a.allowFullMode !== undefined && typeof a.allowFullMode !== "boolean") {
 		warn("claude-bridge: invalid askClaude.allowFullMode: expected a boolean, disabling full mode");
 		a.allowFullMode = false;
 	}
 	if (a.defaultMode !== undefined && !ASK_MODES.has(a.defaultMode)) {
-		warn(`claude-bridge: invalid askClaude.defaultMode "${String(a.defaultMode)}", using "read"`);
+		warn('claude-bridge: invalid askClaude.defaultMode, using "read"');
 		delete a.defaultMode;
 	}
 	if (a.defaultMode === "full" && a.allowFullMode === false) {
@@ -169,7 +206,6 @@ export function loadConfig(cwd: string, globalPath: string = globalConfigPath())
 }
 
 const MODE_ACCESS: Record<AskClaudeMode, number> = { none: 0, read: 1, full: 2 };
-const FORWARD_KEYS = ["personality", "skills", "projectContext", "appendText"] as const;
 
 /** Project settings may customize presentation or restrict access, never widen it. */
 function narrowOnly(global: Config["askClaude"], project: Config["askClaude"]): Config["askClaude"] {

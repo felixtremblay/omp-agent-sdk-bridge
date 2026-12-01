@@ -16,6 +16,7 @@ export interface PendingToolCall {
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
+	sessionKey?: string;
 	/** Newest OMP history rewrite represented in this SDK query. */
 	historyRewriteAt = 0;
 	/** Stop this SDK query without ending OMP's turn, before replacing its history. */
@@ -53,7 +54,11 @@ export class QueryContext {
 	// Per-turn (reset together)
 	turnOutput: AssistantMessage | null = null;
 	turnStarted = false;
-	turnSawStreamEvent = false;
+	responseStart = 0;
+	streamResponseId?: string;
+	streamedResponse = false;
+	streamedStop = false;
+	replacementPrefix?: string;
 	turnSawToolCall = false;
 
 	get turnBlocks(): Array<any> {
@@ -70,7 +75,11 @@ export class QueryContext {
 			stopReason: "stop", timestamp: Date.now(),
 		};
 		this.turnStarted = false;
-		this.turnSawStreamEvent = false;
+		this.responseStart = 0;
+		this.streamResponseId = undefined;
+		this.streamedResponse = false;
+		this.streamedStop = false;
+		this.replacementPrefix = undefined;
 		this.turnSawToolCall = false;
 		// turnToolCallIds and nextHandlerIdx are NOT reset — they persist across
 		// tool-result delivery callbacks within the same assistant message.
