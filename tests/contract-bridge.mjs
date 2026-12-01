@@ -1,7 +1,7 @@
 // Offline SDK-boundary checks: real bridge registration, routing and stream consumption.
 // The SDK query boundary is replaced so these never contact Anthropic or spend usage.
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
@@ -600,6 +600,46 @@ console.log("ok   fresh queries recover from previous limit, upstream and Extra 
 	await new Promise(setImmediate);
 }
 console.log("ok   in-turn compaction replaces the live SDK query and retains every tool result");
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const old = { role: "user", content: "old fixture", timestamp: 1 };
+	const redacted = { ...old, content: "new fixture" };
+	const prompt = { role: "user", content: "continue this conversation", timestamp: 2 };
+	const original = { ...context, messages: [old, prompt] };
+	for (const [suffix, next] of [
+		["reuse", []],
+		["extend", [{ role: "user", content: "intervening message", timestamp: 3 }]],
+	]) {
+		const options = { sessionId: `redacted-fresh-turn-${suffix}`, cwd: agentDir };
+		const answer = await run([success("initial")], original, options);
+		const followup = { ...context, messages: [redacted, prompt, answer, ...next, { ...prompt, timestamp: 4 }] };
+		assert.equal((await run([success("continued")], followup, options)).stopReason, "stop");
+		const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, options.cwd), "utf8");
+		assert.match(mirror, /new fixture/);
+		assert.doesNotMatch(mirror, /old fixture/);
+	}
+
+	const options = { sessionId: "redacted-parked-turn", cwd: agentDir };
+	messages = async function* (closed) {
+		yield toolRequest("toolu_redacted");
+		await closed;
+	};
+	const call = await registered.streamSimple(model, original, options).result();
+	assert.equal(call.stopReason, "toolUse");
+	const parked = queries.at(-1);
+	const filtered = { ...context, messages: [redacted, prompt, call, toolResult("toolu_redacted", "approved output")] };
+	messages = [success("continued")];
+	const continued = registered.streamSimple(model, filtered, options);
+	assert.equal(parked.closed, true, "no tool result can release the old query");
+	const replacement = queries.at(-1);
+	assert.notEqual(replacement.options.resume, parked.options.resume);
+	const mirror = readFileSync(sessionPath(replacement.options.resume, options.cwd), "utf8");
+	assert.match(mirror, /new fixture/);
+	assert.match(mirror, /approved output/);
+	assert.doesNotMatch(mirror, /old fixture/);
+	assert.equal((await continued.result()).stopReason, "stop");
+}
+console.log("ok   changed outbound history replaces stale mirrors and parked tool rounds");
 
 const oneShot = await run([overage, assistant("must not continue"), success("must not continue")], summaryContext);
 assert.equal(oneShot.stopReason, "error");
@@ -607,6 +647,14 @@ assert.match(oneShot.errorMessage, /Extra Usage/);
 assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
 assert.equal(queries.at(-1).closed, true);
 console.log("ok   one-shot Extra Usage stops before subsequent response messages");
+
+{
+	const literal = "/fixture @notes.txt";
+	const summary = { ...summaryContext, messages: [{ role: "user", content: literal, timestamp: 1 }] };
+	assert.equal((await run([success("literal input")], summary)).stopReason, "stop");
+	assert.equal(queries.at(-1).input, literal);
+	assert.equal(queries.at(-1).options.verbatimPrompts, true);
+}
 
 const ask = parent.extensions[0].tools.get("AskClaude").definition;
 assert.equal(ask.approval, "read");
@@ -640,6 +688,81 @@ async function hostBinding(binding, manager, identity, settings = askSettings) {
 	};
 }
 await startBinding(parent, askContext);
+{
+	let hookCalls = 0;
+	const replacePayload = (pi) => pi.on("before_provider_request", () => {
+		hookCalls++;
+		return { fixture: "replacement payload" };
+	});
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const replacement = { path: "fixture-payload-replacer", resolvedPath: "fixture-payload-replacer", factory: replacePayload, error: null };
+	const binding = await bindPreparedExtensions([replacement, ...prepared], cwd);
+	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-provider-replacement")));
+	try {
+		let history = { ...context, messages: [{ role: "user", content: "persisted fixture", timestamp: 1 }, ...context.messages] };
+		const before = queries.length;
+		let dispatches = 0;
+		const request = { ...options, sessionId: "overridden-provider-key",
+			onPayload: (...args) => {
+				assert.equal(queries.length, before + dispatches, "notify before the SDK starts the request");
+				dispatches++;
+				return options.onPayload(...args);
+			},
+		};
+		for (const text of ["first", "second"]) {
+			const answer = await run([success(text)], history, request);
+			assert.equal(answer.stopReason, "stop", answer.errorMessage);
+			assert.equal(answer.content[0].text, text);
+			assert.ok(queries.at(-1).options.resume);
+			history = { ...history, messages: [...history.messages, answer, { role: "user", content: "next fixture", timestamp: 2 }] };
+		}
+		assert.equal(dispatches, 2);
+		assert.equal(hookCalls, 2);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+{
+	const { createAgentSession } = await import("@oh-my-pi/pi-coding-agent");
+	const { initializeExtensions } = await import("@oh-my-pi/pi-coding-agent/modes/runtime-init");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	for (const [kind, text] of [
+		["customSystemPrompt", "CLI prompt: keep this exact fixture"],
+		["systemPrompt", "SDK fixed prompt: keep this exact fixture"],
+	]) {
+		const { session } = await createAgentSession({
+			cwd, agentDir: cwd, model, modelRegistry: registry, authStorage: auth, [kind]: text,
+			sessionManager: SessionManager.create(cwd, join(agentDir, `journal-${kind}`)),
+			settings: Settings.isolated({ "secrets.enabled": false }),
+			preloadedPreparedExtensions: prepared, disableExtensionDiscovery: true, cacheWarming: "off",
+			deferStartupModelCacheHydration: true, deferInteractiveStartupWork: true, deferRetryFallbackValidation: true,
+		});
+		try {
+			await initializeExtensions(session, { reportSendError: (_, error) => { throw error; }, reportRuntimeError: (error) => { throw error; } });
+			messages = [success("agent path")];
+			const before = queries.length;
+			await session.prompt("fixture conversation");
+			assert.equal(queries.length, before + 1);
+			const sdk = queries.at(-1).options;
+			assert.ok(sdk.systemPrompt.append.includes(text));
+			const tools = await withToolClient(sdk.mcpServers["custom-tools"], (client) => client.listTools());
+			assert.ok(tools.tools.some((tool) => tool.name === "read"));
+		} finally {
+			await session.dispose();
+		}
+	}
+	await run([success("utility path")], summaryContext);
+	assert.equal(queries.at(-1).options.systemPrompt, "Summarize the input.");
+	assert.equal(queries.at(-1).options.mcpServers, undefined);
+}
+{
+	const literal = "/fixture @notes.txt";
+	messages = [success("literal input")];
+	const answer = await ask.execute("literal", { prompt: literal, isolated: true }, undefined, undefined, askContext);
+	assert.equal(answer.content[0].text, "literal input");
+	assert.equal(queries.at(-1).input, literal);
+	assert.equal(queries.at(-1).options.verbatimPrompts, true);
+}
 {
 	const invoke = (signal) => ask.execute("cancelled", { prompt: "test cancellation", isolated: true }, signal, undefined, askContext);
 	const before = queries.length;
@@ -750,6 +873,29 @@ assert.equal(queries.at(-1).options.mcpServers, undefined);
 assert.ok(!queries.at(-1).options.systemPrompt.append?.includes("mcp__custom-tools__read"));
 console.log("ok   restricted defaults and explicit full calls cannot enable permission bypass; none has no resolver");
 
+{
+	const bindings = [];
+	for (const [name, askClaude] of [
+		["disabled", { enabled: false }],
+		["restricted", { name: "ProjectAsk", allowFullMode: false }],
+	]) {
+		const cwd = join(agentDir, name);
+		mkdirSync(join(cwd, ".omp"), { recursive: true });
+		writeFileSync(join(cwd, ".omp", "claude-bridge.json"), JSON.stringify({ askClaude }));
+		bindings.push({ cwd, binding: await bindPreparedExtensions(prepared, cwd) });
+	}
+	assert.equal(bindings[0].binding.extensions[0].tools.has("AskClaude"), false);
+	const { binding, cwd } = bindings[1];
+	const tool = binding.extensions[0].tools.get("ProjectAsk").definition;
+	assert.equal(tool.approval, "read");
+	const ctx = { ...askContext, cwd };
+	await startBinding(binding, ctx);
+	const count = queries.length;
+	const answer = await tool.execute("full-disabled", { prompt: "fixture", mode: "full", isolated: true }, undefined, undefined, ctx);
+	assert.equal(answer.isError, true);
+	assert.match(answer.content[0].text, /full mode is disabled/);
+	assert.equal(queries.length, count);
+}
 // Exercise the real MCP server and OMP's real instruction protocols, not a fake reader.
 const { setActiveSkills } = await import("@oh-my-pi/pi-coding-agent/extensibility/skills");
 const { setActiveRules } = await import("@oh-my-pi/pi-coding-agent/capability/rule");
@@ -821,6 +967,38 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 	assert.match(failed.content[0].text, /not a regular file/);
 }
 console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
+{
+	const id = "shared-block-images";
+	const bytes = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWvQAAAAASUVORK5CYII=";
+	const image = { type: "image", mimeType: "image/png", data: bytes };
+	const call = { role: "assistant", provider: "claude-bridge", content: [
+		{ type: "toolCall", id: "toolu_fixture", name: "read", arguments: {} },
+	], timestamp: 2 };
+	const history = [
+		{ role: "user", content: [{ type: "text", text: "keep me" }, image], timestamp: 1 },
+		call,
+		{ ...toolResult("toolu_fixture", "keep this too"), content: [{ type: "text", text: "keep this too" }, image] },
+	];
+	const ctx = { ...askContext, sessionManager: {
+		...askContext.sessionManager, getSessionId: () => id,
+		getBranch: () => history.map((message, index) => ({
+			type: "message", id: String(index), parentId: index === 0 ? null : String(index - 1),
+			timestamp: new Date(index).toISOString(), message,
+		})),
+	} };
+	const inspect = async (blocked) => {
+		await startBinding(parent, ctx, Settings.isolated({ "secrets.enabled": false, "images.blockImages": blocked }));
+		messages = [success("delegation answer")];
+		const result = await ask.execute(id, { prompt: "test", isolated: false }, undefined, undefined, ctx);
+		assert.equal(result.content[0].text, "delegation answer");
+		return readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	};
+	assert.ok((await inspect(false)).includes(bytes));
+	const sanitized = await inspect(true);
+	assert.ok(!sanitized.includes(bytes));
+	assert.match(sanitized, /keep me/);
+	assert.match(sanitized, /keep this too/);
+}
 
 // After a large cache write, tool results are held until the write is readable, so the
 // request they trigger reads it instead of writing it again. The steer still goes first,
@@ -977,6 +1155,29 @@ const warmThinking = { type: "stream_event", event: {
 	}
 }
 console.log("ok   warm fork closes on thinking start or first delta, records usage, and stops on pre-cut-off Extra Usage");
+{
+	const { ensurePersonaStyle } = await import("../src/persona-style.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const binding = await bind();
+	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warm-persona")));
+	const body = "Original refresh persona fixture";
+	const ctx = { ...context, systemPrompt: [`# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
+	try {
+		await run([success("ready")], ctx, options);
+		const turn = queries.at(-1);
+		const root = turn.options.plugins[0].path;
+		const path = join(root, "output-styles", `omp-persona-${turn.options.settings.outputStyle.split(" ").at(-1)}.md`);
+		utimesSync(path, 0, 0);
+		for (let i = 0; i < 8; i++) ensurePersonaStyle(`# Personality\nNewer fixture ${i}`, root);
+		assert.equal(existsSync(path), false, "newer styles evicted the original");
+		const refreshed = await run([warmUsage, warmThinking], ctx, { ...options, maxTokens: 1 });
+		assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
+		assert.equal(queries.at(-1).options.settings.outputStyle, turn.options.settings.outputStyle);
+		assert.match(readFileSync(path, "utf8"), /Original refresh persona fixture/);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
 {
 	const { supportsOutputTokenLimit } = await import("@oh-my-pi/pi-catalog/compat/output-limits");
 	assert.equal(supportsOutputTokenLimit(model), false, "OMP must not advertise a hard cap for this model");
