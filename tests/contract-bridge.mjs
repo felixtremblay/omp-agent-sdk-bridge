@@ -163,6 +163,51 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	}
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const question = context.messages[0];
+	const text = { type: "text", text: "visible reply" };
+	const opaque = { type: "redacted_thinking", data: "b3BhcXVlLXdpcmU=" };
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const start = event({ type: "message_start", message: { id: "msg_protected" } });
+	const open = event({ type: "content_block_start", index: 0, content_block: opaque });
+	const close = event({ type: "content_block_stop", index: 0 });
+	const end = event({ type: "message_stop" });
+	const stop = event({ type: "message_delta", delta: { stop_reason: "end_turn" } });
+	const complete = (id, ...content) => ({ type: "assistant", message: { id, content } });
+	const replay = async (answer, key, first = question) => {
+		const cwd = agentDir;
+		const next = { role: "user", content: "follow-up", timestamp: 9 };
+		const turn = { ...context, messages: [first, answer, next] };
+		assert.equal((await run([success("follow-up answer")], turn, { cwd, sessionId: `protected-${key}` })).stopReason, "stop");
+		const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, cwd), "utf8");
+		return mirror.trim().split("\n").map(JSON.parse).filter((record) => record.type === "assistant")
+			.flatMap((record) => record.message.content);
+	};
+	for (const [kind, frames] of [
+		["streamed", [start, open, complete("msg_protected", opaque), close, stop, end]],
+		["completed", [complete("msg_protected", opaque, text)]],
+	]) {
+		const answer = await run([...frames, success(text.text)], context, { cwd: agentDir, sessionId: `source-${kind}` });
+		assert.deepEqual(await replay(answer, kind), [opaque, text], kind);
+	}
+	const nativeSigned = { type: "thinking", thinking: "Native thinking", signature: "native+/=signature" };
+	const native = {
+		role: "assistant", api: "anthropic-messages", provider: "anthropic", model: model.id, stopReason: "stop", timestamp: 3,
+		content: [{ type: "thinking", thinking: nativeSigned.thinking, thinkingSignature: nativeSigned.signature },
+			{ type: "redactedThinking", data: opaque.data }, text],
+	};
+	assert.deepEqual(await replay(native, "native"), [nativeSigned, opaque, text]);
+	// Same content and cursor, but the route is no longer eligible to replay native thinking.
+	assert.deepEqual(await replay({ ...native, provider: "foreign-gateway" }, "native"), [text]);
+	assert.deepEqual(await replay({ ...native, model: "claude-opus-4-6" }, "different-model"), [text]);
+	assert.deepEqual(await replay(native, "rewritten-prefix", { ...question, historyRewriteAt: 4 }), [text]);
+	const rewritten = await run([start, open, close, end,
+		complete("msg_replacement", { ...opaque, data: "bm90LXJlcGxheWFibGU=" }, text), success(text.text),
+	], context, { cwd: agentDir, sessionId: "source-rewritten" });
+	assert.deepEqual(await replay(rewritten, "rewritten-response"), [text]);
+}
+console.log("ok   compatible protected thinking survives a cold mirror rebuild; incompatible and rewritten blocks do not");
 
 {
 	const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
@@ -1101,6 +1146,68 @@ for (const sessionId of ["omp-a", "omp-b"]) {
 	assert.match(failed.content[0].text, /not a regular file/);
 }
 console.log("ok   shared delegations keep separate mirrors, rebuild missing files, and surface other I/O failures");
+{
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-summaries"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	manager.appendMessage({ role: "user", content: "discarded before compaction", timestamp: 1 });
+	const kept = manager.appendMessage({ role: "user", content: "retained journal tail", timestamp: 2 });
+	const compacted = manager.appendCompaction("compacted journal summary", undefined, kept, 100);
+	manager.appendMessage({ role: "user", content: "discarded on the old branch", timestamp: 3 });
+	manager.branchWithSummary(compacted, "branched journal summary");
+	manager.appendCustomMessageEntry("fixture", "visible journal note", false);
+	manager.appendCustomMessageEntry("fixture", "private journal note", true, undefined, undefined, undefined, true);
+	messages = [success("delegation answer")];
+	const answer = await ask.execute("summaries", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+	assert.equal(answer.content[0].text, "delegation answer");
+	const mirror = readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	for (const marker of ["compacted journal summary", "branched journal summary", "retained journal tail", "visible journal note"]) {
+		assert.equal(mirror.split(marker).length - 1, 1, marker);
+	}
+	assert.doesNotMatch(mirror, /discarded before compaction|discarded on the old branch|private journal note/);
+}
+console.log("ok   shared AskClaude replays OMP journal summaries and eligible custom messages");
+{
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-tool-ids"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	const addRound = (ids, time) => {
+		manager.appendMessage({ role: "user", content: `tool round ${time}`, timestamp: time });
+		manager.appendMessage({ role: "assistant", api: "openai-responses", provider: "openai", timestamp: time + 1,
+			content: ids.map((id, i) => ({ type: "toolCall", id, name: "read", arguments: { path: `${time}-${i}` } })),
+		});
+		for (const [i, id] of ids.entries()) manager.appendMessage(toolResult(id, `result ${time}-${i}`));
+	};
+	const inspect = async () => {
+		messages = [success("delegation answer")];
+		const answer = await ask.execute("replay-ids", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+		assert.equal(answer.content[0].text, "delegation answer");
+		const mirror = queries.at(-1).options.resume;
+		const blocks = readFileSync(askMirrorPath(mirror, ctx.cwd), "utf8").trim().split("\n").flatMap((line) => {
+			const content = JSON.parse(line).message?.content;
+			return Array.isArray(content) ? content : [];
+		});
+		const calls = blocks.filter((block) => block.type === "tool_use");
+		const ids = calls.map((block) => block.id);
+		assert.ok(ids.every((id) => /^[A-Za-z0-9_-]{1,64}$/.test(id)), "all replay IDs meet Anthropic's contract");
+		assert.equal(new Set(ids).size, ids.length, "distinct calls have distinct IDs");
+		assert.deepEqual(
+			blocks.filter((block) => block.type === "tool_result").map((block) => [block.tool_use_id, block.content]),
+			calls.map((block) => [block.id, `result ${block.input.path}`]),
+		);
+		assert.equal(calls.find((block) => block.input.path === "1-3").id, "a_b");
+		return { mirror, ids };
+	};
+	addRound([`call_${"a".repeat(40)}|fc_${"b".repeat(40)}`, "a:b", "a/b", "a_b"], 1);
+	const initial = await inspect();
+	assert.equal(initial.ids.length, 4);
+	addRound(["a.b"], 4);
+	const extended = await inspect();
+	assert.equal(extended.mirror, initial.mirror);
+	assert.deepEqual(extended.ids.slice(0, 4), initial.ids);
+	assert.equal(extended.ids.length, 5);
+}
+console.log("ok   replayed tool IDs remain valid, unique, and paired across a cold import and an append");
 {
 	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-pending"));
 	const ctx = { ...askContext, sessionManager: manager };
