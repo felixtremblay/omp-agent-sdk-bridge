@@ -823,6 +823,42 @@ await startBinding(parent, askContext);
 }
 console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
 {
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const configPath = join(cwd, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const sessions = [];
+	const bindings = [];
+	const payloads = [];
+	try {
+		for (const window of ["1m", "200k"]) {
+			const config = JSON.parse(original);
+			config.provider = { ...config.provider, contextWindow: window };
+			writeFileSync(configPath, JSON.stringify(config));
+			const observer = {
+				path: "fixture-model-observer", resolvedPath: "fixture-model-observer", error: null,
+				factory: (pi) => pi.on("before_provider_request", ({ payload }) => { payloads.push(payload); }),
+			};
+			const binding = await bindPreparedExtensions([...prepared, observer], cwd);
+			bindings.push(binding);
+			sessions.push(await hostBinding(binding, SessionManager.create(cwd, join(agentDir, `journal-window-${window}`))));
+		}
+		for (const [i, cliModel] of [`${model.id}[1m]`, model.id].entries()) {
+			applyExtensionProviders(bindings[1 - i]);
+			messages = [success("first dispatch")];
+			const apiKey = await registry.getApiKey(model);
+			const answer = await streamSimple(model, context, { ...sessions[i].options, apiKey }).result();
+			assert.equal(answer.content[0]?.text, "first dispatch", answer.errorMessage);
+			assert.equal(queries.at(-1).options.extraArgs.model, cliModel, "the initiating session still chooses the SDK model");
+		}
+		assert.deepEqual(payloads, [{ requestedModel: model.id }, { requestedModel: model.id }]);
+	} finally {
+		for (const { runner } of sessions) await runner.emit({ type: "session_shutdown" });
+		applyExtensionProviders(parent);
+		writeFileSync(configPath, original);
+	}
+}
+console.log("ok   first provider hooks report the requested model without borrowing another session's window");
+{
 	let hookCalls = 0;
 	const replacePayload = (pi) => pi.on("before_provider_request", () => {
 		hookCalls++;
@@ -1248,6 +1284,42 @@ console.log("ok   shared delegations keep separate mirrors, rebuild missing file
 	assert.doesNotMatch(mirror, /discarded before compaction|discarded on the old branch|private journal note/);
 }
 console.log("ok   shared AskClaude replays OMP journal summaries and eligible custom messages");
+{
+	const { createSyntheticToolResultMessage } = await import("@oh-my-pi/pi-agent-core");
+	const { INTERRUPTED_THINKING_MESSAGE_TYPE } = await import("@oh-my-pi/pi-coding-agent/session/messages");
+	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-provider-errors"));
+	const ctx = { ...askContext, sessionManager: manager };
+	await startBinding(parent, ctx);
+	const provider = { api: "openai-responses", provider: "openai" };
+	// Normal restores drop failed turns. A saved continuity marker can retain
+	// a failed turn, in which case the outbound replay policy still applies.
+	const retainForContinuity = () => manager.appendCustomMessageEntry(INTERRUPTED_THINKING_MESSAGE_TYPE, "saved continuity note", false);
+	manager.appendMessage({ role: "user", content: "first question", timestamp: 1 });
+	manager.appendMessage({ ...provider, role: "assistant", timestamp: 2, stopReason: "error",
+		stopDetails: { type: "refusal" }, content: [{ type: "text", text: "fixture refusal explanation" }] });
+	retainForContinuity();
+	manager.appendMessage({ role: "user", content: "second question", timestamp: 3 });
+	const call = { type: "toolCall", id: "toolu_provider_error", name: "read", arguments: { path: "fixture.txt" } };
+	manager.appendMessage({ ...provider, role: "assistant", timestamp: 4, stopReason: "error", content: [call] });
+	retainForContinuity();
+	manager.appendMessage(createSyntheticToolResultMessage(call, "error", "fixture upstream error"));
+	manager.appendCustomMessageEntry("fixture", "eligible note after failure", false);
+	messages = [success("delegation answer")];
+	const answer = await ask.execute("provider-errors", { prompt: "test", isolated: false }, undefined, undefined, ctx);
+	assert.equal(answer.content[0].text, "delegation answer");
+	const mirror = readFileSync(askMirrorPath(queries.at(-1).options.resume, ctx.cwd), "utf8");
+	assert.match(mirror, /eligible note after failure/);
+	assert.doesNotMatch(mirror, /fixture refusal explanation|fixture upstream error/);
+	const results = mirror.trim().split("\n").flatMap((line) => {
+		const content = JSON.parse(line).message?.content;
+		return Array.isArray(content) ? content.filter((block) => block.type === "tool_result") : [];
+	});
+	assert.deepEqual(results, [{
+		type: "tool_result", tool_use_id: call.id, is_error: true,
+		content: "Tool call was not executed because the provider stream ended with an error before the tool could run.",
+	}]);
+}
+console.log("ok   shared AskClaude follows OMP's replay policy for refusals and synthetic provider errors");
 {
 	const manager = SessionManager.create(askContext.cwd, join(agentDir, "journal-ask-tool-ids"));
 	const ctx = { ...askContext, sessionManager: manager };
