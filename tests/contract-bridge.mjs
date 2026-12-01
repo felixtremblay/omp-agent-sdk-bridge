@@ -1071,6 +1071,48 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
 
+// OMP's Auto-Learn capture runs on a copy of the main conversation under a new
+// session ID, with the main session as its promptCacheKey. It forks the main
+// mirror instead of rebuilding one, and the fork is dropped when it finishes.
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const mainKey = "omp-capture-main";
+	const user = (text, timestamp) => ({ role: "user", content: [{ type: "text", text }], timestamp });
+	const reply = (text, timestamp) => ({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop", timestamp });
+	const capturePrompt = (timestamp) => ({ role: "developer", attribution: "agent", content: [{ type: "text", text: "capture lessons" }], timestamp });
+	const mainHistory = [user("earlier", 1), reply("earlier answer", 2), user("main question", 3)];
+	const finalUuid = "00000000-0000-4000-8000-00000000f1a1";
+	const answer = await run([{ ...assistant("main answer"), uuid: finalUuid }, success("main answer")], { ...context, messages: mainHistory }, { sessionId: mainKey, cwd });
+	const main = __test.getSharedSession(mainKey);
+	assert.ok(main?.completed && main.finalAssistant && main.finalUuid === finalUuid, "the main turn leaves a completed mirror");
+	const mainFile = sessionPath(main.sessionId, cwd);
+	const captured = [...mainHistory, { ...answer, timestamp: 9 }];
+
+	const capture = (key, history, opts = {}, batch = []) => run([...batch, assistant("Done."), success("Done.")],
+		{ ...context, messages: [...history, capturePrompt(10)] }, { sessionId: key, promptCacheKey: mainKey, cwd, ...opts });
+	await capture("capture-0", captured);
+	assert.notEqual(queries.at(-1).options.forkSession, true, "no fork before Claude Code has written the final answer");
+
+	appendFileSync(mainFile, JSON.stringify({ type: "assistant", uuid: finalUuid, sessionId: main.sessionId }) + "\n");
+	await capture("capture-1", captured, {}, [{ type: "system", subtype: "init", session_id: main.sessionId }]);
+	const forked = queries.at(-1).options;
+	assert.equal(forked.resume, main.sessionId, "the capture resumes the main mirror");
+	assert.equal(forked.forkSession, true, "as a fork, so the main mirror is never written");
+	assert.equal(forked.resumeSessionAt, finalUuid, "up to the final answer, so later appends stay out");
+	assert.ok(forked.sessionId && forked.sessionId !== main.sessionId, "the fork gets its own session ID");
+	assert.equal(__test.getSharedSession("capture-1"), null, "the fork's mirror is dropped when it finishes");
+	assert.equal(__test.getSharedSession(mainKey), main, "the main mirror is untouched");
+	assert.ok(existsSync(mainFile), "the main mirror file is kept, whatever ID Claude Code reports");
+
+	await capture("capture-2", [...mainHistory, reply("a different answer", 9)]);
+	assert.notEqual(queries.at(-1).options.forkSession, true, "a history that differs from the main mirror is rebuilt");
+	assert.notEqual(queries.at(-1).options.resume, main.sessionId);
+	await capture(`${mainKey}:side:x`, captured, { parentSessionId: mainKey });
+	assert.notEqual(queries.at(-1).options.forkSession, true, "side requests never fork");
+}
+console.log("ok   Auto-Learn captures fork the main mirror when their history matches it, and drop the fork afterwards");
+
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;

@@ -30,6 +30,8 @@ export class QueryContext {
 	retire: (() => void) | undefined;
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
+	/** Claude Code's transcript UUID for the newest top-level assistant message. */
+	lastAssistantUuid?: string;
 	currentPiStream: AssistantMessageEventStream | null = null;
 	history: readonly string[] = [];
 	toolAssistant?: string;

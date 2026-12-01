@@ -14,7 +14,7 @@ import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionPath, type ToolRound } from "./session-extend.js";
+import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -304,6 +304,9 @@ interface SessionState {
 	// Set when a query completed: the whole file is clean, including the final
 	// assistant message that OMP's next context carries after `cursor`.
 	completed?: boolean;
+	// Claude Code's transcript entry for finalAssistant: a fork resumes up to it,
+	// so anything appended to the file after the turn stays out of the fork.
+	finalUuid?: string;
 }
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
@@ -876,6 +879,10 @@ interface SyncResult {
 	/** How the session was prepared, for the ledger. */
 	path: SyncPath;
 	preserveSharedSession?: boolean;
+	/** Resume `sessionId` as a new session (forkSession): a copy of another key's conversation. */
+	fork?: boolean;
+	/** With fork: the transcript entry to resume up to (resumeSessionAt). */
+	forkAt?: string;
 }
 
 /**
@@ -962,6 +969,7 @@ function syncSharedSession(
 	key: string = DEFAULT_SESSION_KEY,
 	replaceActiveQuery = false,
 	history = messages.map(messageFingerprint),
+	forkSource?: SessionState,
 ): SyncResult {
 	const slot = sessionSlot(key);
 	const last = messages[messages.length - 1];
@@ -1003,7 +1011,7 @@ function syncSharedSession(
 			missed.length === 1 && (missed[0] as { role?: string }).role === "assistant";
 		if (missed.length === 0 || trailingAssistantOnly) {
 			slot.s = {
-				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined,
+				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined,
 				cleanBytes: bytes, cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
 			};
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
@@ -1026,6 +1034,21 @@ function syncSharedSession(
 	if (!replaceActiveQuery && slot.s && priorMessages.length >= slot.s.cursor) {
 		const extended = extendCleanSession(slot, key, priorMessages, cwd, history, customToolNameToSdk);
 		if (extended) return extended;
+	}
+
+	// FORK path: a new key whose conversation is another key's completed turn
+	// (OMP's Auto-Learn capture runs on a copy of the main conversation and
+	// passes the main session as its promptCacheKey). Resuming that session as a
+	// fork keeps Claude Code's own records, so the copy reads the cached prefix
+	// instead of writing the whole conversation again. The fork is one-off: a key
+	// that keeps talking rebuilds on its next turn.
+	if (!replaceActiveQuery && !slot.s && forkSource?.completed && !forkSource.needsRebuild &&
+		forkSource.cwd === cwd && forkSource.finalAssistant !== undefined && forkSource.finalUuid !== undefined &&
+		priorMessages.length === forkSource.cursor + 1 && history[forkSource.cursor] === forkSource.finalAssistant &&
+		historyMatches(forkSource.history, history, forkSource.cursor) &&
+		sessionFileHasEntry(forkSource.sessionId, cwd, forkSource.finalUuid)) {
+		debug(`syncResult: path=fork from=${forkSource.sessionId.slice(0, 8)} priors=${priorMessages.length}`);
+		return { sessionId: forkSource.sessionId, path: "fork", fork: true, forkAt: forkSource.finalUuid };
 	}
 
 	// REBUILD path
@@ -1675,6 +1698,7 @@ async function consumeQuery(
 			completed = !moreInput;
 			queryCtx.rateLimitStop = undefined;
 		}
+		if (message.type === "assistant" && !message.parent_tool_use_id) queryCtx.lastAssistantUuid = message.uuid;
 		if (!queryCtx.currentPiStream || !queryCtx.turnOutput) continue;
 
 		switch (message.type) {
@@ -1927,12 +1951,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		return stream;
 	}
 	const slot = sessionSlot(sessionKey);
-	// Side requests (OMP sets parentSessionId) get their own short-lived mirror,
-	// dropped when they finish so their session files don't pile up. A continued
-	// side conversation (/btw follow-ups) keeps its mirror: see side-conversation.ts.
-	const sideConversation = sideRequest && isSideConversation(sessionKey);
-	const ephemeral = sideRequest && !sideConversation;
-
 	// OMP 18 starts some runs with a "developer" message (auto-continue); it is a prompt like a user message.
 	const lastRole = lastMsg?.role;
 	const lastMsgRole = lastRole === "developer" ? "user" : lastRole;
@@ -2049,8 +2067,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 
 	// --- Fresh query ---
-	if (!sideRequest) discardWarmRecipe(owner);
-	const warmRevision = owner.warmRevision;
 
 	// Routing and teardown own this context by identity, even between back-to-back turns.
 	const queryCtx = new QueryContext();
@@ -2067,12 +2083,19 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.history = history;
 
 	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
+	// OMP's Auto-Learn capture names the main conversation as its promptCacheKey.
+	const cacheKey = (options as { promptCacheKey?: string } | undefined)?.promptCacheKey;
+	const forkSource = persistent && !sideRequest && cacheKey && cacheKey !== sessionKey && !slot.s &&
+		![...activeQueryContexts].some((active) => active.sessionKey === cacheKey && active.activeQuery)
+		? owner.sessions.get(cacheKey) : undefined;
+	// A fork must not cancel the owning conversation's idle cache refresh.
+	if (!sideRequest && !forkSource) discardWarmRecipe(owner);
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
 		env = childEnv();
 		if (persistent) {
-			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined, history);
+			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined, history, forkSource);
 		} else {
 			if (context.messages.length !== 1 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2080,11 +2103,20 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			syncResult = { sessionId: null, path: "clean-start" };
 		}
 	} catch (error) {
+		if (forkSource) discardWarmRecipe(owner);
 		failTurn(queryCtx, sessionKey, errorMessage(error));
 		return stream;
 	}
-	const { sessionId: resumeSessionId } = syncResult;
-	const freshSessionId = !persistent || resumeSessionId ? undefined : randomUUID();
+	const { sessionId: resumeSessionId, fork, forkAt } = syncResult;
+	if (forkSource && !fork) discardWarmRecipe(owner);
+	// Side requests (OMP sets parentSessionId) and forks get their own short-lived
+	// mirror, dropped when they finish so their session files don't pile up. A
+	// continued side conversation (/btw follow-ups) keeps its mirror: see side-conversation.ts.
+	const sideConversation = sideRequest && isSideConversation(sessionKey);
+	const ephemeral = (sideRequest && !sideConversation) || fork === true;
+	const warmRevision = owner.warmRevision;
+	// --session-id is allowed with --resume only for a fork, which needs its own ID.
+	const freshSessionId = !persistent || (resumeSessionId && !fork) ? undefined : randomUUID();
 	const promptBlocks = extractUserPromptBlocks(context.messages);
 	let promptText = extractUserPrompt(context.messages) ?? (resultIds ? "[continue]" : "");
 
@@ -2154,7 +2186,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		extraArgs,
 		...thinkingOptions(thinking),
 		...(mcpServers ? { mcpServers } : {}),
-		...(resumeSessionId ? { resume: resumeSessionId } : {}),
+		...(resumeSessionId ? { resume: resumeSessionId, ...(fork ? { forkSession: true, resumeSessionAt: forkAt } : {}) } : {}),
 		...(freshSessionId ? { sessionId: freshSessionId } : {}),
 		...(!persistent ? { persistSession: false } : {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
@@ -2187,14 +2219,14 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	debug("provider: fresh query",
 		`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
-		`resume=${resumeSessionId?.slice(0, 8) ?? "none"} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
+		`resume=${resumeSessionId?.slice(0, 8) ?? "none"}${fork ? " (fork)" : ""} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
 		`append=${systemPromptAppend?.length ?? 0}ch persona=${personaStyle ? "output-style" : promptParts.personality ? "appended" : "none"} strictMcp=${strictMcpConfigEnabled} session=${sessionKey}${sideRequest ? " (side)" : ""}`,
 		`promptLen=${promptText.length} promptBlocks=${promptBlocks?.length ?? 0}`);
 
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
 	let retired = false;
-	let mirrorId = resumeSessionId ?? freshSessionId;
+	let mirrorId = freshSessionId ?? resumeSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
 	if (dispatch) {
 		await dispatch();
@@ -2205,7 +2237,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let turnSignal: AbortSignal | undefined;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
-	const canWarm = persistent && !sideRequest && !syncResult.preserveSharedSession && !owner.warmBlocked.has(sessionKey);
+	const canWarm = persistent && !sideRequest && !fork && !syncResult.preserveSharedSession && !owner.warmBlocked.has(sessionKey);
 	let onSubscription = providerSettings.billing === "subscription";
 	if (canWarm && providerSettings.cacheWarming !== "omp" && (providerSettings.billing ?? "inherit") === "inherit") {
 		void started.accountInfo().then(info => {
@@ -2291,7 +2323,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	(ready ?? Promise.resolve()).then(() =>
 		consumeQuery(started, customToolNameToPi, model, () => retired || wasAborted || epoch !== owner.epoch, queryCtx, stopForExtraUsage, turnMeter))
 		.then(async ({ capturedSessionId }) => {
-			mirrorId = capturedSessionId ?? mirrorId;
+			// A fork runs under the ID the bridge gave it; never adopt another for cleanup.
+			if (!fork) mirrorId = capturedSessionId ?? mirrorId;
 			if (retired) return;
 			debug(`provider: consumeQuery completed, stopReason=${queryCtx.turnOutput?.stopReason}, aborted=${wasAborted}`);
 
@@ -2355,8 +2388,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					const resumeId = slot.s?.sessionId;
 					if (!resumeId) throw new Error("claude-bridge: cannot replay an undelivered steer without a saved transcript.");
 
-					// --session-id can't accompany --resume.
-					const { sessionId: _freshId, ...baseOptions } = queryOptions;
+					// --session-id can't accompany --resume; a continuation resumes the fork itself.
+					const { sessionId: _freshId, forkSession: _fork, resumeSessionAt: _at, ...baseOptions } = queryOptions;
 					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 					sdkQuery.close();
 					const continuation = startQuery({ prompt: steerPrompt, options: contOptions });
@@ -2386,6 +2419,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			}
 			if (slot.s?.completed && slot.s.sessionId === queryCtx.mirrorSessionId && queryCtx.turnOutput) {
 				slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
+				slot.s.finalUuid = queryCtx.lastAssistantUuid;
 			}
 			if (retired) return;
 
