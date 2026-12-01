@@ -255,3 +255,10 @@ test("prompt cache TTL defaults to 5m for both buckets, can be 1h, or left to Cl
 	assert.equal(left.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h", "the user's own setting is left alone");
 	assert.equal(ccChildEnv({ promptCacheTtl: "default" }, {}).CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL, undefined);
 });
+
+test("history fingerprint ignores OMP's stream index and traced intent on a block, not its arguments", async () => {
+	const { messageFingerprint } = await import("../src/history-fingerprint.ts");
+	const call = (extra) => ({ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a", i: "Reading a" }, ...extra }] });
+	assert.equal(messageFingerprint(call({ index: 0, intent: "Reading a" })), messageFingerprint(call({})));
+	assert.notEqual(messageFingerprint(call({ arguments: { path: "b" } })), messageFingerprint(call({})));
+});
