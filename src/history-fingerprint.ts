@@ -2,27 +2,45 @@ import { createHash } from "node:crypto";
 import type { Context } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import { PROVIDER_ID } from "./convert.js";
 
-/** Hash outbound content and tool pairing, ignoring timestamps and accounting. */
-export function messageFingerprint(message: Context["messages"][number]): string {
-	const hash = createHash("sha256");
-	hash.update(JSON.stringify([message.role, outboundContent(message.content)]));
-	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));
-	if (message.role === "assistant" && message.content.some((block) => block.type === "thinking" && block.thinkingSignature)) {
-		hash.update(String(message.provider === PROVIDER_ID || message.api === "anthropic"));
-	}
-	return hash.digest("base64url");
+type Message = Context["messages"][number];
+
+/** Hash outbound content and tool pairing, ignoring OMP's display metadata. */
+export function messageFingerprint(message: Message): string {
+	const content = outboundContent(message);
+	const fields = message.role === "toolResult"
+		? [message.role, content, message.toolCallId, message.isError]
+		: [message.role, content];
+	return createHash("sha256").update(JSON.stringify(fields, canonicalObjectKeys)).digest("base64url");
 }
 
-// OMP keeps its copy of a streamed block with the bridge's stream index, and
-// records a traced tool call's intent on it afterwards. Neither field reaches
-// Claude, so neither may look like a history rewrite.
-function outboundContent(content: Context["messages"][number]["content"]): unknown {
+function outboundContent(message: Message): unknown {
+	const { content } = message;
 	if (!Array.isArray(content)) return content;
-	return content.map((block) => {
-		if (!("index" in block) && !("intent" in block)) return block;
-		const { index: _index, intent: _intent, ...rest } = block as typeof block & { index?: number; intent?: string };
-		return rest;
-	});
+	const signedThinking = message.role === "assistant" &&
+		(message.provider === PROVIDER_ID || message.api === "anthropic");
+	const blocks = [];
+	for (const block of content) {
+		if (block.type === "text") {
+			blocks.push([block.type, block.text]);
+		} else if (block.type === "image" && message.role !== "assistant") {
+			blocks.push([block.type, block.mimeType, block.data]);
+		} else if (block.type === "thinking" && signedThinking && block.thinkingSignature) {
+			blocks.push([block.type, block.thinking ?? "", block.thinkingSignature]);
+		} else if (block.type === "toolCall") {
+			blocks.push([block.type, block.id, block.name, block.arguments ?? {}]);
+		}
+	}
+	return blocks;
+}
+
+// Tool inputs are JSON objects: key order does not change the call, but array order does.
+function canonicalObjectKeys(_key: string, value: unknown): unknown {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+	const keys = Object.keys(value);
+	if (keys.every((key, i) => i === 0 || keys[i - 1] <= key)) return value;
+	const ordered: Record<string, unknown> = Object.create(null);
+	for (const key of keys.sort()) ordered[key] = (value as Record<string, unknown>)[key];
+	return ordered;
 }
 
 export function historyMatches(previous: readonly string[], current: readonly string[], length: number): boolean {

@@ -7,7 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
-- Keep tool results in the running Claude query when OMP stores a tool call with its stream index or traced intent, instead of rebuilding the conversation on every tool round.
+- Keep tool results in the running Claude query when OMP adds display metadata such as thinking duration, stream index or traced intent. Changes to the actual conversation still invalidate the mirror.
+- Stop a private Auto-Learn capture if it requests a tool outside its capture permissions, instead of repeatedly asking Claude to continue. Normal conversations retain their tools.
 - Fork the main conversation's Claude session for OMP's Auto-Learn capture turns instead of rebuilding it, so each capture reads the cached conversation rather than writing it again.
 - Keep ordinary `--no-session` follow-ups in the same unsaved Claude conversation without creating a transcript.
 - Report cache-refresh usage already received before cancellation without renewing the cache, and respect OMP's streaming refresh spend limit.

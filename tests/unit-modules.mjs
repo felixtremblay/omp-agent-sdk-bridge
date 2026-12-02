@@ -6,6 +6,7 @@ import { effortFor, planThinking } from "../src/effort.ts";
 import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../src/askclaude-tools.ts";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
+import { messageFingerprint } from "../src/history-fingerprint.ts";
 import { shortPath } from "../src/askclaude-ui.ts";
 
 // --- child env ---
@@ -256,9 +257,63 @@ test("prompt cache TTL defaults to 5m for both buckets, can be 1h, or left to Cl
 	assert.equal(ccChildEnv({ promptCacheTtl: "default" }, {}).CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL, undefined);
 });
 
-test("history fingerprint ignores OMP's stream index and traced intent on a block, not its arguments", async () => {
-	const { messageFingerprint } = await import("../src/history-fingerprint.ts");
-	const call = (extra) => ({ role: "assistant", content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a", i: "Reading a" }, ...extra }] });
-	assert.equal(messageFingerprint(call({ index: 0, intent: "Reading a" })), messageFingerprint(call({})));
-	assert.notEqual(messageFingerprint(call({ arguments: { path: "b" } })), messageFingerprint(call({})));
+test("persisted thinking metadata does not invalidate the fingerprint of an open tool turn", () => {
+	const assistant = (content) => ({ role: "assistant", provider: "claude-bridge", content });
+	const thinking = { type: "thinking", thinking: "Inspect the file before changing it.", thinkingSignature: "signed" };
+	const text = { type: "text", text: "I'll read it first." };
+	const call = { type: "toolCall", id: "t1", name: "read", arguments: { path: "a", i: "Reading a" } };
+	const streamed = assistant([{ ...thinking, index: 0 }, text, { ...call, index: 2 }]);
+	const persisted = assistant([{ ...thinking, duration: 317, narration: true }, { ...text, textSignature: "omp" }, { ...call, intent: "Reading a" }]);
+	assert.equal(messageFingerprint(streamed), messageFingerprint(persisted));
+});
+
+test("history fingerprint detects changes to replayable signed thinking", () => {
+	const thinking = { type: "thinking", thinking: "Check the file.", thinkingSignature: "signed" };
+	const assistant = (block, source = { provider: "claude-bridge" }) => ({
+		role: "assistant", ...source, content: [block, { type: "text", text: "I'll check." }],
+	});
+	const original = messageFingerprint(assistant(thinking));
+	assert.equal(original, messageFingerprint(assistant(thinking, { api: "anthropic" })));
+	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinking: "Check the directory." })));
+	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinkingSignature: "different" })));
+	assert.notEqual(original, messageFingerprint(assistant(thinking, { provider: "other" })));
+});
+
+test("history fingerprint ignores object key order but detects tool call rewrites", () => {
+	const args = {
+		path: "a", i: "Editing a", edits: [{ oldText: "old", newText: "new" }, { oldText: "new", newText: "final" }],
+	};
+	const call = (extra) => ({
+		role: "assistant", content: [{ type: "toolCall", id: "t1", name: "edit", arguments: args, ...extra }],
+	});
+	const original = messageFingerprint(call());
+	assert.equal(original, messageFingerprint(call({
+		arguments: { edits: [{ newText: "new", oldText: "old" }, { newText: "final", oldText: "new" }], i: "Editing a", path: "a" },
+	})));
+	for (const change of [
+		{ id: "t2" },
+		{ name: "other" },
+		{ arguments: { ...args, path: "b" } },
+		{ arguments: { ...args, i: "Editing another file" } },
+		{ arguments: { ...args, edits: [...args.edits].reverse() } },
+		{ arguments: { ...args, edits: [{ ...args.edits[0], newText: "different" }, args.edits[1]] } },
+	]) assert.notEqual(original, messageFingerprint(call(change)));
+});
+
+test("history fingerprint detects result payload and pairing changes, not display details", () => {
+	const text = { type: "text", text: "File contents" };
+	const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
+	const result = { role: "toolResult", toolCallId: "t1", isError: false, content: [text, image] };
+	const original = messageFingerprint(result);
+	assert.equal(original, messageFingerprint({
+		...result, details: { elapsed: 10 }, content: [text, { ...image, detail: "high" }],
+	}));
+	for (const change of [
+		{ toolCallId: "t2" },
+		{ isError: true },
+		{ content: [{ ...text, text: "Different contents" }, image] },
+		{ content: [text, { ...image, mimeType: "image/jpeg" }] },
+		{ content: [text, { ...image, data: "bmV3" }] },
+		{ content: [image, text] },
+	]) assert.notEqual(original, messageFingerprint({ ...result, ...change }));
 });

@@ -511,8 +511,110 @@ console.log("ok   one-off side requests and /btw reject tool attempts without pa
 		const inbound = typeof message.content === "string" ? message.content : message.content[0].text;
 		assert.deepEqual(await promptFor(message, "ordinary-or-unknown"), [{ type: "text", text: inbound }]);
 	}
+
+	const captureContext = {
+		...context,
+		messages: [capture],
+		tools: [...context.tools, ...["learn", "manage_skill"].map((name) => ({ ...context.tools[0], name }))],
+	};
+	const use = (name, id) => ({ type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: {} });
+	const request = (...blocks) => ({ type: "assistant", message: { content: blocks } });
+	const captureOptions = (sessionId) => ({ sessionId, cwd: agentDir });
+	const expectDenied = async (batch, ctx, options) => {
+		messages = [...batch, success("This retry must not be consumed.")];
+		const before = queries.length;
+		const stream = registered.streamSimple(model, ctx, options);
+		for await (const event of stream) assert.ok(!event.type.startsWith("toolcall_"), "forbidden calls must not be published");
+		const failure = await stream.result();
+		assert.equal(failure.stopReason, "error");
+		assert.match(failure.errorMessage, /Auto-Learn capture stopped/);
+		assert.deepEqual(failure.content, []);
+		assert.equal(queries.length, before + 1);
+		const query = queries.at(-1);
+		assert.equal(query.closed, true);
+		assert.equal(query.delivered.length, batch.length, "stop before another SDK message");
+		return query;
+	};
+	const streamed = await expectDenied([
+		{ type: "stream_event", event: { type: "message_start" } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { ...use("bash", "toolu_capture_bash"), name: "Bash" } } },
+	], captureContext, captureOptions("capture-streamed-denial"));
+	const server = streamed.options.mcpServers["custom-tools"];
+	await withToolClient(server, async (client) => {
+		assert.ok((await client.listTools()).tools.some(({ name }) => name === "read"), "keep schemas for prefix reuse");
+		const refused = await client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+		assert.equal(refused.isError, true);
+		assert.match(refused.content[0].text, /Auto-Learn capture stopped/);
+	});
+	await expectDenied(
+		[request(use("learn", "toolu_capture_mixed_learn"), use("read", "toolu_capture_mixed_read"))],
+		captureContext, captureOptions("capture-mixed-denial"),
+	);
+
+	const rounds = [["learn", "toolu_capture_learn"], ["manage_skill", "toolu_capture_manage"]];
+	const saved = rounds.map(() => Promise.withResolvers());
+	messages = async function* (closed) {
+		for (const [i, [name, id]] of rounds.entries()) {
+			yield request(use(name, id));
+			await Promise.race([saved[i].promise, closed]);
+		}
+		yield success("Done.");
+	};
+	const multiOptions = captureOptions("capture-multi-round");
+	const multiBefore = queries.length;
+	const history = [...captureContext.messages];
+	let response = await registered.streamSimple(model, captureContext, multiOptions).result();
+	const multiQuery = queries.at(-1);
+	await withToolClient(multiQuery.options.mcpServers["custom-tools"], async (client) => {
+		for (const [i, [name, id]] of rounds.entries()) {
+			assert.equal(response.stopReason, "toolUse");
+			assert.equal(response.content[0].name, name);
+			const text = `Persisted by OMP: ${name}`;
+			history.push(response, toolResult(id, text));
+			const result = client.callTool({ name, arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			const followup = registered.streamSimple(model, { ...captureContext, messages: history.slice() }, multiOptions).result();
+			const delivered = await result;
+			assert.ok(!delivered.isError);
+			assert.equal(delivered.content[0].text, text);
+			saved[i].resolve();
+			response = await followup;
+		}
+	});
+	assert.equal(response.stopReason, "stop");
+	assert.equal(response.content[0]?.text, "Done.");
+	assert.equal(queries.length, multiBefore + 1);
+
+	const cold = await expectDenied([toolRequest("toolu_capture_cold_read")],
+		{ ...captureContext, messages: history }, captureOptions("capture-cold-denial"));
+	assert.ok(cold.options.resume, "a cold tool-result tail rebuilds with the capture policy");
+	assert.equal(cold.input[0].text, "[continue]");
+
+	const rewriteOptions = captureOptions("capture-rewrite-denial");
+	const rewriteId = "toolu_capture_rewrite_learn";
+	messages = async function* (closed) {
+		yield request(use("learn", rewriteId));
+		await closed;
+	};
+	const parkedCall = await registered.streamSimple(model, captureContext, rewriteOptions).result();
+	assert.equal(parkedCall.stopReason, "toolUse");
+	const parkedQuery = queries.at(-1);
+	const rewritten = {
+		...captureContext,
+		messages: [{ role: "user", content: "Compacted prefix", historyRewriteAt: 2, timestamp: 2 }, parkedCall, toolResult(rewriteId, "Saved before rebuild")],
+	};
+	const replacement = await expectDenied([toolRequest("toolu_capture_replacement_read")], rewritten, rewriteOptions);
+	assert.equal(parkedQuery.closed, true);
+	assert.ok(replacement.options.resume);
+	assert.notEqual(replacement.options.resume, parkedQuery.options.sessionId);
+	assert.equal(__test.getSharedSession(rewriteOptions.sessionId), null, "drop the rebuilt private mirror");
+
+	const pasted = { role: "user", content: original, timestamp: 5 };
+	const ordinary = await run([toolRequest("toolu_regular_read"), success("No retries")],
+		{ ...captureContext, messages: [...history, response, pasted] }, multiOptions);
+	assert.equal(ordinary.stopReason, "toolUse", "neither quoted capture text nor earlier capture history restricts new user turns");
+	assert.equal(ordinary.content[0]?.name, "read");
 }
-console.log("ok   only OMP's private capture gets a completion instead of an instruction to stay silent");
+console.log("ok   private Auto-Learn captures allow persistence rounds and stop on other tools, even after a rebuild");
 
 const notices = [];
 await parent.extensions[0].handlers.get("session_start")[0]({ type: "session_start" }, {
