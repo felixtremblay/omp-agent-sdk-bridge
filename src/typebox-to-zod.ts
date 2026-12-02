@@ -35,6 +35,26 @@ function asMeta(schema: JsonSchema): JsonSchema {
 	return rest;
 }
 
+function resolveLocalRef(schema: JsonSchema, doc: JsonSchema, seen = new Set<string>()): JsonSchema {
+	const ref = typeof schema.$ref === "string" ? schema.$ref : undefined;
+	if (!ref || !ref.startsWith("#/") || seen.has(ref)) return schema;
+	const segments = ref.slice(2).split("/").map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+	let target: unknown = doc;
+	for (const seg of segments) {
+		if (!isRecord(target) || !Object.hasOwn(target, seg)) return schema;
+		target = target[seg];
+	}
+	if (!isRecord(target)) return schema;
+	seen.add(ref);
+	const resolved = resolveLocalRef(target, doc, seen);
+	const { $ref: _r, ...siblings } = schema;
+	return Object.keys(siblings).length ? { ...resolved, ...siblings } : resolved;
+}
+
+function isObjectBranch(branch: JsonSchema): boolean {
+	return isRecord(branch.properties) || branch.type === "object";
+}
+
 /**
  * A root union of object branches (`{anyOf: [{properties…}, …]}`) has no top-level
  * properties, and the Messages API rejects combinators at the `input_schema` root.
@@ -42,40 +62,59 @@ function asMeta(schema: JsonSchema): JsonSchema {
  * and only keys required by every branch stay required. Branch correlations are
  * intentionally relaxed because the API requires a plain object at the root.
  */
-function mergeRootUnion(schema: JsonSchema): JsonSchema | null {
-	const branches = (schema.anyOf ?? schema.oneOf) as unknown;
-	if (!Array.isArray(branches) || !branches.length || !branches.every((b) => isRecord(b) && isRecord(b.properties))) return null;
+function mergeRootUnion(schema: JsonSchema, doc: JsonSchema): JsonSchema | null {
+	const rawBranches = (schema.anyOf ?? schema.oneOf) as unknown;
+	if (!Array.isArray(rawBranches) || !rawBranches.length) return null;
+	const branches: JsonSchema[] = [];
+	for (const raw of rawBranches) {
+		if (!isRecord(raw)) return null;
+		const resolved = resolveLocalRef(raw, doc);
+		if (!isObjectBranch(resolved)) return null;
+		branches.push(resolved);
+	}
 	const alternatives = new Map<string, JsonSchema[]>();
-	let required: Set<string> | null = null;
-	for (const branch of branches as JsonSchema[]) {
-		for (const [key, prop] of Object.entries(branch.properties as Record<string, unknown>)) {
-			if (!isRecord(prop)) continue;
-			const values = alternatives.get(key) ?? [];
-			values.push(prop);
-			alternatives.set(key, values);
+	if (isRecord(schema.properties)) {
+		for (const [key, prop] of Object.entries(schema.properties as Record<string, unknown>)) {
+			if (isRecord(prop)) alternatives.set(key, [prop]);
+		}
+	}
+	let branchRequired: Set<string> | null = null;
+	for (const branch of branches) {
+		if (isRecord(branch.properties)) {
+			for (const [key, prop] of Object.entries(branch.properties as Record<string, unknown>)) {
+				if (!isRecord(prop)) continue;
+				const values = alternatives.get(key) ?? [];
+				values.push(prop);
+				alternatives.set(key, values);
+			}
 		}
 		const req = new Set(Array.isArray(branch.required) ? branch.required as string[] : []);
-		required = required ? new Set([...required].filter((k) => req.has(k))) : req;
+		branchRequired = branchRequired ? new Set([...branchRequired].filter((k) => req.has(k))) : req;
 	}
 	const properties: Record<string, JsonSchema> = {};
 	for (const [key, values] of alternatives) {
 		properties[key] = values.length === 1 ? values[0] : { anyOf: values };
 	}
+	const rootRequired = Array.isArray(schema.required) ? schema.required as string[] : [];
+	const mergedRequired = [...new Set([...rootRequired, ...(branchRequired ?? [])])];
 	const { anyOf: _a, oneOf: _o, ...rest } = schema;
-	return { ...rest, type: "object", properties, required: [...(required ?? [])] };
+	return { ...rest, type: "object", properties, required: mergedRequired };
 }
 
 /** Zod object for createSdkMcpServer that lists exactly `schema` and accepts any arguments. */
 export function jsonSchemaToZodSchema(schema: unknown): z.ZodTypeAny {
-	let root: JsonSchema = isRecord(schema) ? schema : {};
-	if (!isRecord(root.properties)) root = mergeRootUnion(root) ?? { ...root, properties: {} };
+	const doc: JsonSchema = isRecord(schema) ? schema : {};
+	let root = resolveLocalRef(doc, doc);
+	if (Array.isArray(root.anyOf ?? root.oneOf)) root = mergeRootUnion(root, doc) ?? root;
+	if (!isRecord(root.properties)) root = { ...root, properties: {} };
 	const shape: Record<string, z.ZodTypeAny> = {};
 	for (const [key, prop] of Object.entries(root.properties as Record<string, unknown>)) {
 		shape[key] = z.unknown().meta(isRecord(prop) ? asMeta(prop) : {}).optional();
 	}
 	const rootMeta: JsonSchema = { required: Array.isArray(root.required) ? root.required : [] };
 	for (const key of ["$defs", "definitions", "additionalProperties", "description"]) {
-		if (root[key] !== undefined) rootMeta[key] = root[key];
+		const value = root[key] ?? doc[key];
+		if (value !== undefined) rootMeta[key] = value;
 	}
 	return z.object(shape).meta(rootMeta);
 }

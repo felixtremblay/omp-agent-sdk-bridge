@@ -2259,7 +2259,7 @@ console.log("ok   MCP replacements keep distinct arguments and native Read still
 	const done = await doneStream.result();
 	assert.equal(queries.length, before + 1, "tool result stays in-query instead of rebuilding");
 	assert.deepEqual(delivered, ["file contents"]);
-	assert.equal(done.stopReason, "stop");
+	assert.equal(done.stopReason, "stop", done.errorMessage);
 
 	// Next user turn after a stop turn whose thinking.duration drifted must also reuse, not rebuild.
 	const mirrorId = parked.options.sessionId ?? parked.options.resume;
@@ -2278,5 +2278,263 @@ console.log("ok   MCP replacements keep distinct arguments and native Read still
 	assert.match(readFileSync(mirrorFile, "utf8"), /kept-across-thinking-duration/, "thinking.duration drift must not rebuild the mirror on follow-up");
 }
 console.log("ok   OMP thinking.duration annotations do not interrupt tool rounds or rebuild mirrors");
+{
+	// A1-01 + A4-03: cut-off streamed tool_use + second message_start text reply does not collide on block.index,
+	// does not invoke finishToolBatch on abandoned toolCall, and clears stale cttl.
+	const opt = { sessionId: "cutoff-second-msg", cwd: agentDir };
+	const out = await run([
+		{ type: "stream_event", event: { type: "message_start", message: { id: "m_cut_1", usage: { input_tokens: 10, cache_creation_input_tokens: 5000, cache_creation: { ephemeral_1h_input_tokens: 5000 }, output_tokens: 1 } } } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_abandoned", name: "mcp__custom-tools__read", input: {} } } },
+		{ type: "stream_event", event: { type: "input_json_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a' } } },
+		// Cut off before content_block_stop / message_delta; second message_start replaces it with plain text and 0 cache write.
+		{ type: "stream_event", event: { type: "message_start", message: { id: "m_cut_2", usage: { input_tokens: 10, cache_creation_input_tokens: 0, output_tokens: 1 } } } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Clean reply." } } },
+		{ type: "stream_event", event: { type: "content_block_stop", index: 0 } },
+		{ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } },
+		{ type: "stream_event", event: { type: "message_stop" } },
+		success("Clean reply."),
+	], { ...context, messages: [{ role: "user", content: "hi", timestamp: 1 }] }, opt);
+	assert.equal(out.stopReason, "stop");
+	assert.deepEqual(out.content.filter((b) => b.type === "toolCall"), [], "abandoned toolCall from cut-off response is dropped");
+	assert.equal(out.content.find((b) => b.type === "text")?.text, "Clean reply.");
+	assert.equal(out.usage.cttl, undefined, "stale 1h cache-write split is cleared on new message_start");
+}
+console.log("ok   cut-off response followed by second message_start clears stale block indices, tool calls, and cttl");
+{
+	// A1-04 + A2-02 + A2-05: persistent tool round rebinds signal, delivers interleaved steer between parallel toolResults,
+	// and retires when context.tools changes mid-turn.
+	const opt = { sessionId: "parallel-steer-and-tools", cwd: agentDir };
+	const readTool = { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const editTool = { name: "edit", description: "Edit", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const baseCtx = { ...context, tools: [readTool] };
+	const u1 = { role: "user", content: "read two files", timestamp: 1 };
+	const seenPrompts = [];
+	messages = async function* (closed, input) {
+		const q = queries.at(-1);
+		for (const event of [
+			{ type: "message_start", message: { id: "m_par", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_p1", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "a.txt" }) } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_p2", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "b.txt" }) } },
+			{ type: "content_block_stop", index: 1 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		// Drain promptStream like Claude Code's stdin reader so push() acks settle immediately.
+		const drain = (async () => {
+			for (;;) {
+				const { value, done } = await input.next();
+				if (done) break;
+				seenPrompts.push(value);
+			}
+		})();
+		const res = await Promise.race([
+			withToolClient(q.options.mcpServers["custom-tools"], async (client) => [
+				await client.callTool({ name: "read", arguments: { path: "a.txt" } }, undefined, { signal: AbortSignal.timeout(2000) }),
+				await client.callTool({ name: "read", arguments: { path: "b.txt" } }, undefined, { signal: AbortSignal.timeout(2000) }),
+			]),
+			closed.then(() => null),
+		]);
+		if (!res) return;
+		for (const msg of seenPrompts) {
+			if (msg?.uuid) yield { type: "user", isReplay: true, uuid: msg.uuid };
+		}
+		yield success("both read");
+		await drain;
+	};
+	const call = await registered.streamSimple(model, { ...baseCtx, messages: [u1] }, opt).result();
+	assert.equal(call.stopReason, "toolUse");
+	const parked = queries.at(-1);
+	// Interleaved steer between toolu_p1 and toolu_p2 must be pushed to promptStream even though last message is toolResult.
+	const done = await registered.streamSimple(model, {
+		...baseCtx,
+		messages: [u1, call, toolResult("toolu_p1", "A"), { role: "user", content: "also check c.txt", timestamp: 2 }, toolResult("toolu_p2", "B")],
+	}, opt).result();
+	assert.equal(done.stopReason, "stop", done.errorMessage);
+	assert.ok(
+		seenPrompts.some((m) => Array.isArray(m?.message?.content) && m.message.content.some((b) => b.text === "also check c.txt")),
+		"interleaved steer between parallel toolResults must reach promptStream",
+	);
+
+	// Now verify mid-turn context.tools change retires the parked query instead of serving stale tools.
+	const opt2 = { sessionId: "mid-turn-tools-change", cwd: agentDir };
+	messages = async function* (closed) {
+		for (const event of [
+			{ type: "message_start", message: { id: "m_t1", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_tc1", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "a.txt" }) } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		await closed;
+	};
+	const call2 = await registered.streamSimple(model, { ...baseCtx, messages: [u1] }, opt2).result();
+	const parked2 = queries.at(-1);
+	const before2 = queries.length;
+	messages = [success("rebuilt with edit tool")];
+	const done2 = await registered.streamSimple(model, {
+		...context,
+		tools: [readTool, editTool],
+		messages: [u1, call2, toolResult("toolu_tc1", "A")],
+	}, opt2).result();
+	assert.equal(parked2.closed, true, "mid-turn context.tools change must retire the live tool query");
+	assert.equal(queries.length, before2 + 1, "rebuilt query starts with updated tools");
+	assert.equal(done2.stopReason, "stop");
+
+	// A1-04: persistent tool-result turn rebinds a fresh options.signal.
+	const opt3 = { sessionId: "rebind-signal-persistent", cwd: agentDir };
+	messages = async function* (closed) {
+		for (const event of [
+			{ type: "message_start", message: { id: "m_sig", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_sig", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "a.txt" }) } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		await closed;
+	};
+	const call3 = await registered.streamSimple(model, { ...baseCtx, messages: [u1] }, opt3).result();
+	const parked3 = queries.at(-1);
+	const ac2 = new AbortController();
+	const turn2Stream = registered.streamSimple(model, {
+		...baseCtx,
+		messages: [u1, call3, toolResult("toolu_sig", "A")],
+	}, { ...opt3, signal: ac2.signal });
+	ac2.abort();
+	const abortedRes = await turn2Stream.result();
+	assert.equal(parked3.closed, true, "aborting Turn 2's signal closes the persistent parked query");
+	assert.equal(abortedRes.stopReason, "aborted");
+}
+console.log("ok   interleaved steers, mid-turn tool updates, and persistent Turn-2 abort signals work end-to-end");
+{
+	// A1-02: aborting during async onPayload on tool-result delivery returns aborted, not error.
+	const opt = { sessionId: "abort-during-onpayload", cwd: agentDir };
+	const readTool = { name: "read", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } };
+	const baseCtx = { ...context, tools: [readTool] };
+	const u1 = { role: "user", content: "read", timestamp: 1 };
+	messages = async function* (closed) {
+		for (const event of [
+			{ type: "message_start", message: { id: "m_onp", usage: { input_tokens: 2, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_onp", name: "mcp__custom-tools__read", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ path: "a.txt" }) } },
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+			{ type: "message_stop" },
+		]) yield { type: "stream_event", event };
+		await closed;
+	};
+	const call = await registered.streamSimple(model, { ...baseCtx, messages: [u1] }, opt).result();
+	const ac = new AbortController();
+	const turn2 = registered.streamSimple(model, {
+		...baseCtx,
+		messages: [u1, call, toolResult("toolu_onp", "A")],
+	}, {
+		...opt,
+		signal: ac.signal,
+		onPayload: async () => {
+			ac.abort();
+			throw new Error("hook aborted");
+		},
+	});
+	const res = await turn2.result();
+	assert.equal(res.stopReason, "aborted", "abort during onPayload on tool-result turn must end as aborted, not error");
+}
+console.log("ok   abort during onPayload on tool-result delivery ends cleanly as aborted");
+{
+	// A2-03: /btw follow-up with thinking + multiple text blocks reuses warm mirror instead of rebuilding.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const btwOpt = { sessionId: "main-for-btw:side:conversation:btw:thinking:0", cwd: agentDir };
+	const q1 = { role: "user", content: "Quick question?", timestamp: 1 };
+	const r1 = await run([
+		{ type: "stream_event", event: { type: "message_start", message: { id: "m_btw_1", usage: { input_tokens: 5, output_tokens: 1 } } } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "pondering" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_btw" } } },
+		{ type: "stream_event", event: { type: "content_block_stop", index: 0 } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Part one. " } } },
+		{ type: "stream_event", event: { type: "content_block_stop", index: 1 } },
+		{ type: "stream_event", event: { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Part two." } } },
+		{ type: "stream_event", event: { type: "content_block_stop", index: 2 } },
+		{ type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 10 } } },
+		{ type: "stream_event", event: { type: "message_stop" } },
+		success("Part one. Part two."),
+	], { ...context, messages: [q1] }, btwOpt);
+	assert.equal(r1.stopReason, "stop");
+	const btwMirrorId = queries.at(-1).options.sessionId ?? queries.at(-1).options.resume;
+	const btwMirrorFile = sessionPath(btwMirrorId, agentDir);
+	mkdirSync(dirname(btwMirrorFile), { recursive: true });
+	writeFileSync(btwMirrorFile, JSON.stringify({ type: "marker", sessionId: btwMirrorId, note: "btw-mirror-kept" }) + "\n");
+	// OMP's btw-turn.ts replays only visible concatenated text without thinking blocks.
+	const replayedBtw = { role: "assistant", content: [{ type: "text", text: "Part one. Part two." }], api: model.api, provider: model.provider, model: model.id, usage: r1.usage, stopReason: "stop", timestamp: 2 };
+	const r2 = await run([success("Follow-up answer.")], {
+		...context,
+		messages: [q1, replayedBtw, { role: "user", content: "And next?", timestamp: 3 }],
+	}, btwOpt);
+	assert.equal(r2.stopReason, "stop");
+	assert.equal(queries.at(-1).options.resume, btwMirrorId, "/btw follow-up resumes warm mirror");
+	assert.match(readFileSync(btwMirrorFile, "utf8"), /btw-mirror-kept/, "/btw thinking + multi-text reply must not trigger mirror rebuild");
+}
+console.log("ok   /btw follow-ups with thinking and multiple text blocks reuse their warm mirror");
+{
+	// A2-04: shorter matching-prefix history without needsRebuild rebuilds with priorMessages instead of dropping them.
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const opt = { sessionId: "shorter-prefix-rebuild", cwd: agentDir };
+	const u1 = { role: "user", content: "turn 1", timestamp: 1 };
+	const a1 = await run([success("answer 1")], { ...context, messages: [u1] }, opt);
+	const mirror1 = queries.at(-1).options.sessionId;
+	mkdirSync(dirname(sessionPath(mirror1, agentDir)), { recursive: true });
+	writeFileSync(sessionPath(mirror1, agentDir), JSON.stringify({ type: "user", sessionId: mirror1, uuid: "u1", message: { role: "user", content: "turn 1" } }) + "\n");
+	const u2 = { role: "user", content: "turn 2", timestamp: 2 };
+	const a2 = await run([success("answer 2")], { ...context, messages: [u1, a1, u2] }, opt);
+	const u3 = { role: "user", content: "turn 3", timestamp: 3 };
+	const a3 = await run([success("answer 3")], { ...context, messages: [u1, a1, u2, a2, u3] }, opt);
+	assert.equal(a3.stopReason, "stop");
+	// Now history shrinks back to [u1, a1, u2_alt] (priorMessages.length = 2 < cursor = 4) without a session_tree event.
+	const rShrunk = await run([success("rebuilt answer")], {
+		...context,
+		messages: [u1, a1, { role: "user", content: "branch from turn 1", timestamp: 4 }],
+	}, opt);
+	assert.equal(rShrunk.stopReason, "stop");
+	const resumed = queries.at(-1).options.resume;
+	assert.ok(resumed, "shorter non-empty history must rebuild and resume a mirror instead of clean-starting with zero history");
+	const rebuiltText = readFileSync(sessionPath(resumed, agentDir), "utf8");
+	assert.match(rebuiltText, /turn 1/);
+	assert.match(rebuiltText, /answer 1/);
+}
+console.log("ok   shorter matching-prefix history rebuilds with prior messages instead of dropping history");
+{
+	// A3-06: AskClaude ignores subagent stream_event text & stop_reason when parent_tool_use_id is set.
+	const binding = await bind();
+	const delegated = binding.extensions[0].tools.get("AskClaude").definition;
+	const { SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager");
+	const ctx = { ...askContext, sessionManager: SessionManager.inMemory(askContext.cwd) };
+	await startBinding(binding, ctx);
+	messages = [
+		{ type: "stream_event", parent_tool_use_id: "toolu_sub_1", event: { type: "content_block_delta", delta: { type: "text_delta", text: "SUBAGENT NOISE" } } },
+		{ type: "stream_event", parent_tool_use_id: "toolu_sub_1", event: { type: "message_delta", delta: { stop_reason: "refusal" } } },
+		{ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Top-level answer." } } },
+		{ type: "result", subtype: "success", stop_reason: null, result: "", usage: { input_tokens: 1, output_tokens: 2 } },
+	];
+	const res = await delegated.execute("subagent-stream", { prompt: "check", isolated: true }, undefined, undefined, ctx);
+	assert.equal(res.isError, undefined, `subagent refusal must not fail top-level AskClaude: ${res.content?.[0]?.text}`);
+	assert.equal(res.content[0].text, "Top-level answer.");
+
+	// Top-level non-streamed assistant stop_reason: "max_tokens" with result.stop_reason: null still reports truncation.
+	messages = [
+		{ type: "assistant", message: { stop_reason: "max_tokens", content: [{ type: "text", text: "Cut off" }] } },
+		{ type: "result", subtype: "success", stop_reason: null, result: "Cut off", usage: { input_tokens: 1, output_tokens: 2 } },
+	];
+	const truncated = await delegated.execute("assistant-trunc", { prompt: "check", isolated: true }, undefined, undefined, ctx);
+	assert.equal(truncated.isError, true);
+	assert.match(truncated.content[0].text, /truncated/i);
+}
+console.log("ok   AskClaude ignores subagent stream_event stop/text and honors top-level assistant stop_reason");
 
 auth.close();

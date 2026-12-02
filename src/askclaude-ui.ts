@@ -51,7 +51,8 @@ export function formatToolAction(tc: ToolCallState): string | undefined {
 		return path ? `Bash(${path})` : "Bash";
 	} else if (verb === "agent") {
 		const input = tc.rawInput as Record<string, unknown> | undefined;
-		return `Agent(${String(input?.description ?? "").slice(0, 40)})`;
+		const desc = typeof input?.description === "string" ? input.description.slice(0, 40) : "";
+		return desc ? `Agent(${desc})` : "Agent";
 	} else if (verb === "grep") {
 		const input = tc.rawInput as Record<string, unknown> | undefined;
 		const pat = typeof input?.pattern === "string" ? input.pattern.slice(0, 40) : "";

@@ -1,17 +1,33 @@
 // The usage panel and ledger are shared by all OMP processes for one agent dir.
 // Use OMP's process-owned lock so a crash cannot strand either writer.
-import { acquireFileLock, tryAcquireFileLock, withFileLockSync } from "@oh-my-pi/pi-utils";
+import { acquireFileLock, tryAcquireFileLock, withFileLock, withFileLockSync } from "@oh-my-pi/pi-utils";
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { parseLedger, type LedgerEntry } from "./usage-ledger.js";
-import { loadUsageState, type UsageState } from "./usage-report.js";
+import { emptyUsageState, loadUsageState, type UsageState } from "./usage-report.js";
 
 const failedPaths = new Set<string>();
 const MAX_LEDGER_BYTES = 8 * 1024 * 1024;
 const LOCK_WAIT = { retries: 25, retryDelayMs: 10 };
+const WIN_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 const lastByte = Buffer.allocUnsafe(1); // accessed only inside synchronous writes
 const pendingAppends = new Map<string, string[]>();
+
+function renameWithRetry(from: string, to: string): void {
+	const attempts = process.platform === "win32" ? 5 : 1;
+	for (let i = 0; ; i++) {
+		try {
+			renameSync(from, to);
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (i + 1 >= attempts || !code || !WIN_RETRY_CODES.has(code)) throw error;
+			Atomics.wait(sleepCell, 0, 0, 10);
+		}
+	}
+}
 
 function warnWriteFailure(path: string): void {
 	if (failedPaths.has(path)) return;
@@ -36,7 +52,7 @@ export function updateUsageState(path: string, update: (state: UsageState) => bo
 		const tmp = `${path}.${randomUUID()}.tmp`;
 		try {
 			writeFileSync(tmp, JSON.stringify(state), { flag: "wx", mode: 0o600 });
-			renameSync(tmp, path);
+			renameWithRetry(tmp, path);
 		} catch (error) {
 			rmSync(tmp, { force: true });
 			throw error;
@@ -44,10 +60,18 @@ export function updateUsageState(path: string, update: (state: UsageState) => bo
 	});
 }
 
+/** Read usage state under the writer's lock so concurrent Windows renames cannot collide. */
+export async function readUsageState(path: string): Promise<UsageState> {
+	if (!statSync(dirname(path), { throwIfNoEntry: false }) || !statSync(path, { throwIfNoEntry: false })) {
+		return emptyUsageState();
+	}
+	return withFileLock(path, async () => loadUsageState(path), LOCK_WAIT);
+}
+
 function writeLedgerLine(path: string, line: string): void {
 	let size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
 	if (size > MAX_LEDGER_BYTES) {
-		renameSync(path, `${path}.1`);
+		renameWithRetry(path, `${path}.1`);
 		size = 0;
 	}
 	const fd = openSync(path, "a+", 0o600);

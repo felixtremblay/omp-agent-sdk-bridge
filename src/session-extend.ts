@@ -121,7 +121,7 @@ export function extendCleanSession<M extends { role?: string }>(
 	state: CleanState,
 	priorMessages: readonly M[],
 	cwd: string,
-	importTail: (session: Session, messages: M[]) => void,
+	importTail: (session: Session, messages: M[], answeredResults?: M[]) => void,
 ): Extended | undefined {
 	let tail = priorMessages.slice(state.cursor);
 	let targetId = state.sessionId;
@@ -154,16 +154,22 @@ export function extendCleanSession<M extends { role?: string }>(
 	}
 	const session = openSession({ sessionId: targetId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
 	const keptRecords = session.records.length;
-	// A clean point taken at a tool round ends on Claude Code's tool_use records. Their
-	// results answer those records directly; importMessages would drop them as orphans.
-	const answered = tail.findIndex((m) => m.role !== "toolResult");
-	const results = answered < 0 ? tail : tail.slice(0, answered);
+	// A clean point taken at a tool round ends on Claude Code's tool_use records. Collect
+	// every toolResult before the next assistant turn (even across interleaved steers),
+	// since importMessages would drop results whose tool_use lives in the kept CC records.
+	const nextAssistant = tail.findIndex((m) => m.role === "assistant");
+	const roundSlice = nextAssistant < 0 ? tail : tail.slice(0, nextAssistant);
+	const results = roundSlice.filter((m) => m.role === "toolResult");
+	const rest = [
+		...roundSlice.filter((m) => m.role !== "toolResult"),
+		...(nextAssistant < 0 ? [] : tail.slice(nextAssistant)),
+	];
 	if (results.length > 0) {
 		const [message] = convertPiMessages(results as never[]).anthropicMessages;
 		const blocks = Array.isArray(message?.content) ? message.content : [];
 		session.addToolResults(blocks.flatMap((b) => b.type === "tool_result" ? [{ toolUseId: b.tool_use_id, content: b.content, isError: b.is_error }] : []));
 	}
-	importTail(session, tail.slice(results.length));
+	importTail(session, rest, results);
 	session.save();
 	return { sessionId: targetId, cleanBytes: sessionFileBytes(targetId, cwd), keptRecords, totalRecords: session.records.length, convertedMessages: tail.length };
 }

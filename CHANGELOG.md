@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Keep `/btw` follow-up turns reusing their warm Claude mirror when Claude emits thinking blocks or multiple text blocks instead of rebuilding the mirror on every follow-up.
+- Deliver user steers interleaved between parallel tool results both live and when extending a rolled-back Claude mirror, without dropping later tool results as orphans.
+- Replace a live parked tool-round query when OMP changes active tools, projected system prompt, or working directory mid-turn, and retire persistent parked queries before compaction, `/tree`, or a fresh prompt rebuilds the mirror.
+- Keep streaming state, tool calls, and cache-write TTL splits clean when Claude Code replaces a cut-off response with a second `message_start` or replays deferred steers in a continuation query.
+- Rebind `AbortSignal` across persistent tool-result turns, finish aborts during async `onPayload` dispatch cleanly as aborted, and close an idle-EOF race in `--no-session` follow-ups.
+- Rebuild from all prior messages when OMP history shortens without a compaction/tree event, and require a completed query before skipping trailing assistant messages in shared AskClaude mirrors.
+- Omit empty text blocks paired with images in converted `tool_result` arrays, preserve root `$ref`, `properties` + `anyOf`/`oneOf`, and empty-object union branches in MCP tool schemas, and avoid false `sessionId drift` warnings on metadata-bounded Claude JSONL files.
+- Scope OMP prompt extraction so `# Personality` only reads before `Runtime`, H1 headings inside `<generic-rules>` do not truncate skills and rules, and literal `</project-context>`/`</critical>` text inside repository files does not truncate project context or leak harness reminders.
+- Honor Windows case-insensitive environment-variable names when stripping parent Claude Code session variables, enforcing child guards, and respecting user fine-grained tool streaming opt-outs.
+- Stop stripping OMP tools matching `askClaude.name` when AskClaude is disabled, isolate AskClaude's top-level text and stop reason from subagent stream events, and guard malformed `Agent` descriptions in AskClaude status updates.
+- Stop arming plan-limit wait classification on allowed Extra Usage turns or stale earlier rejections once a window returns to allowed.
+- Harden usage storage and `/claude-usage` against unknown or malformed ledger entries, locked concurrent Windows reads/renames, and persona output-style atomic writes/LRU eviction.
+- Clarify in the README and config comments that AskClaude never forwards OMP's Skills & Rules section.
 - Keep tool rounds and follow-up turns in the same Claude conversation when OMP adds or re-times non-outbound block metadata such as `thinking.duration` (fixes repeated session rebuilds and cache misses on every tool call in OMP 19.4+).
 - Report the requested OMP model to provider hooks when the initiating session's Claude context window is not yet known.
 - Keep API refusals and raw provider errors out of shared AskClaude history while retaining that an affected tool did not run.

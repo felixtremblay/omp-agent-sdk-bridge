@@ -25,11 +25,45 @@ export function verifyWrittenSession(jsonlPath: string, expectedSessionId: strin
 		warnings.push(`record count mismatch — expected=${expectedRecordCount} actual=${lines.length} path=${jsonlPath} bytes=${content.length}`);
 		return warnings;
 	}
+	if (lines.length === 0) return warnings;
 	try {
-		const firstRec = JSON.parse(lines[0]);
-		const lastRec = JSON.parse(lines[lines.length - 1]);
-		if (firstRec.sessionId !== expectedSessionId || lastRec.sessionId !== expectedSessionId) {
-			warnings.push(`sessionId drift — expected=${expectedSessionId} first=${firstRec.sessionId} last=${lastRec.sessionId}`);
+		// Always parse the boundary lines to catch truncated/malformed JSONL.
+		const firstLineRec = JSON.parse(lines[0]) as Record<string, unknown>;
+		const lastLineRec = lines.length > 1 ? JSON.parse(lines[lines.length - 1]) as Record<string, unknown> : firstLineRec;
+		const carriesSessionId = (rec: Record<string, unknown>) =>
+			"sessionId" in rec || rec.type === "user" || rec.type === "assistant";
+		let firstId: unknown;
+		let hasFirst = false;
+		if (carriesSessionId(firstLineRec)) {
+			firstId = firstLineRec.sessionId;
+			hasFirst = true;
+		} else {
+			for (let i = 1; i < lines.length; i++) {
+				const rec = JSON.parse(lines[i]) as Record<string, unknown>;
+				if (carriesSessionId(rec)) {
+					firstId = rec.sessionId;
+					hasFirst = true;
+					break;
+				}
+			}
+		}
+		let lastId: unknown;
+		let hasLast = false;
+		if (carriesSessionId(lastLineRec)) {
+			lastId = lastLineRec.sessionId;
+			hasLast = true;
+		} else {
+			for (let i = lines.length - 2; i >= 0; i--) {
+				const rec = JSON.parse(lines[i]) as Record<string, unknown>;
+				if (carriesSessionId(rec)) {
+					lastId = rec.sessionId;
+					hasLast = true;
+					break;
+				}
+			}
+		}
+		if ((hasFirst && firstId !== expectedSessionId) || (hasLast && lastId !== expectedSessionId)) {
+			warnings.push(`sessionId drift — expected=${expectedSessionId} first=${String(firstId)} last=${String(lastId)}`);
 		}
 	} catch {
 		warnings.push(`malformed JSONL — path=${jsonlPath}`);

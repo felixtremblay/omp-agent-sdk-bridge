@@ -147,3 +147,22 @@ test("the ledger keeps generation order, filters by time, and skips torn lines",
 	];
 	assert.deepEqual(parseLedger(generations, 15).map((e) => e.kind), ["one-shot", "warm"]);
 });
+
+test("malformed ledger entries, prototype/unknown kinds, and missing token fields never crash or poison totals with NaN", () => {
+	const entries = parseLedger([
+		'{"ts":100,"kind":"toString"}\n' +
+		'{"ts":100,"kind":"future-kind","input":10,"cacheRead":20,"cacheWrite":0,"output":5}\n' +
+		'{"ts":100,"kind":"turn"}\n' +
+		'{"ts":100,"kind":"turn","input":10,"cacheRead":90,"cacheWrite":0,"output":5,"miss":true}\n' +
+		'null\n[]\n{"ts":"bad","kind":"turn"}\n',
+	], 50);
+	assert.deepEqual(entries.map((e) => e.kind), ["future-kind", "turn", "turn"]);
+	const s = summarizeLedger(entries);
+	assert.equal(s.byKind.turn.input, 10);
+	assert.equal(s.byKind.turn.cacheRead, 90);
+	assert.equal(s.hitRate, 0.9);
+	assert.equal(s.misses.length, 0);
+	const report = formatReport(s, 24, "fixture.jsonl").join("\n");
+	assert.match(report, /future-kind\s+1 turn/);
+	assert.doesNotMatch(report, /NaN/);
+});

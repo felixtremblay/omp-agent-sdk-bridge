@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { explainClaudeError, explainPlanLimit, formatResetsAt, isExtraUsage, newRateLimitTracker, rateLimitNotice } from "../src/rate-limit.ts";
+import { explainClaudeError, explainPlanLimit, formatResetsAt, isExtraUsage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
 
 // SDKRateLimitInfo units: utilization is a fraction 0..1, resetsAt is Unix seconds.
 const inAnHour = Math.floor(Date.now() / 1000) + 3600;
@@ -125,4 +125,29 @@ test("plan-limit errors without a usable reset still classify for OMP", () => {
 test("errors that are not plan limits pass through unchanged", () => {
 	const msg = "Unexpected EOF while reading the stream";
 	assert.equal(explainPlanLimit(msg, Date.now() + 3_600_000, new Date()), msg);
+});
+
+test("nextRateLimitStop ignores allowed Extra Usage and clears stale stops only for matching windows", () => {
+	const overageAllowed = { status: "rejected", rateLimitType: "five_hour", resetsAt: inAnHour, isUsingOverage: true, overageStatus: "allowed" };
+	assert.equal(nextRateLimitStop(undefined, overageAllowed, true), undefined, "allowed Extra Usage must not arm a plan-limit stop");
+	assert.equal(nextRateLimitStop(undefined, overageAllowed, false), overageAllowed, "disallowed Extra Usage arms stop");
+	const overageRejected = { ...overageAllowed, overageStatus: "rejected" };
+	assert.equal(nextRateLimitStop(undefined, overageRejected, true), overageRejected, "rejected overage still arms stop");
+
+	const sevenDayStop = { status: "rejected", rateLimitType: "seven_day", resetsAt: inAnHour };
+	assert.equal(
+		nextRateLimitStop(sevenDayStop, { status: "allowed", rateLimitType: "five_hour" }, false),
+		sevenDayStop,
+		"allowed event on another window must not wipe seven_day stop",
+	);
+	assert.equal(
+		nextRateLimitStop(sevenDayStop, { status: "allowed", rateLimitType: "seven_day" }, false),
+		undefined,
+		"allowed event on the same window clears stale stop",
+	);
+	assert.equal(
+		nextRateLimitStop(sevenDayStop, { status: "allowed" }, false),
+		undefined,
+		"unqualified allowed clears stale stop",
+	);
 });

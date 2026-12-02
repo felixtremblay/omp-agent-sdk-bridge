@@ -18,13 +18,14 @@ export class QueryContext {
 	// Query-scoped (fully isolated per query)
 	activeQuery: unknown | null = null;
 	sessionKey?: string;
-	modelPlan?: { cliModel: string; thinking: ThinkingPlan };
+	modelPlan?: { cliModel: string; thinking: ThinkingPlan; cwd?: string; systemKey?: string; toolsKey?: string };
+	/** Rebind the active AbortSignal for the current turn of this query (persistent or in-memory). */
+	setSignal?: (signal: AbortSignal | undefined) => void;
 	/** A session-owned SDK query that keeps its history only in memory. */
 	memory?: {
 		requestKey: string;
 		finalAssistant?: string;
 		idle: boolean;
-		setSignal: (signal: AbortSignal | undefined) => void;
 	};
 	/** Newest OMP history rewrite represented in this SDK query. */
 	historyRewriteAt = 0;

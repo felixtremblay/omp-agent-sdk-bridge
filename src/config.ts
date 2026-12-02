@@ -36,7 +36,7 @@ export interface Config {
 		defaultModel?: string;
 		defaultIsolated?: boolean;
 		allowFullMode?: boolean;
-		/** What of OMP's prompt reaches a delegated Claude. Personality is off by default. */
+		/** What of OMP's prompt reaches a delegated Claude. Personality is off by default; skills are never forwarded. */
 		forward?: ForwardSettings;
 	};
 	provider?: {
@@ -226,7 +226,7 @@ function narrowOnly(global: Config["askClaude"], project: Config["askClaude"]): 
 	if (global?.forward || forward) {
 		merged.forward = { ...global?.forward };
 		for (const key of FORWARD_KEYS) {
-			// Forwarding is default-on except personality; a project can only turn it off.
+			// Forwarding is default-on except personality (and skills, which AskClaude never forwards); a project can only turn it off.
 			if (forward?.[key] === false) merged.forward[key] = false;
 		}
 	}

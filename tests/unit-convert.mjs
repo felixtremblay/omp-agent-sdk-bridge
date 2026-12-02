@@ -34,6 +34,11 @@ test("image-only tool results remain visible to the model", () => {
 	assert.equal(anthropicMessages[1].content[0].is_error, false);
 });
 
+test("empty text blocks paired with images are omitted from tool_result arrays", () => {
+	const { anthropicMessages } = convertResult([{ type: "text", text: "" }, image]);
+	assert.deepEqual(anthropicMessages[1].content[0].content, [convertedImage]);
+});
+
 test("text-only and empty tool results retain their supported string shape", () => {
 	for (const [input, expected] of [
 		["plain text", "plain text"],

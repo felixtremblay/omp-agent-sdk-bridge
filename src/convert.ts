@@ -157,7 +157,7 @@ export function convertPiMessages(
 			const blocks = [];
 			if (Array.isArray(msg.content)) {
 				for (const block of msg.content) {
-					if (block.type === "text" && typeof block.text === "string") blocks.push({ type: "text", text: block.text });
+					if (block.type === "text" && typeof block.text === "string" && block.text) blocks.push({ type: "text", text: block.text });
 					else if (block.type === "image" && block.data && block.mimeType) {
 						blocks.push({ type: "image", source: { type: "base64", media_type: block.mimeType, data: block.data } });
 					}

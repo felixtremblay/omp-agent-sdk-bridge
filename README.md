@@ -188,7 +188,7 @@ Global: `~/.omp/agent/claude-bridge.json`. Project: `.omp/claude-bridge.json`, w
 | `cacheWarming` | `"subscription"` | Use the break-even rule on a verified Claude plan, or `"omp"` to keep OMP's rule on all routes. |
 | `pathToClaudeCodeExecutable` | — | Use this `claude` binary instead of the SDK's bundled one. |
 
-**`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default).
+**`askClaude`**: `enabled` (true), `name`, `label`, `description`, `defaultMode` (`"read"`), `defaultModel` (`"opus"`), `defaultIsolated` (false), `allowFullMode` (true), `forward` (personality off by default; skills are never forwarded).
 
 Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in is treated as off. An explicitly malformed `allowFullMode` disables full mode rather than enabling it.
 

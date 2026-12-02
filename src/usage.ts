@@ -66,6 +66,9 @@ export function applyClaudeUsage(
 		} else {
 			delete target.cttl;
 		}
+	} else if (target.cttl) {
+		const splitTotal = (target.cttl.ephemeral5m ?? 0) + (target.cttl.ephemeral1h ?? 0);
+		if (target.cacheWrite === 0 || splitTotal > target.cacheWrite) delete target.cttl;
 	}
 
 	const reasoning = count(report.reasoning_tokens) ?? count(report.thinking_tokens);
