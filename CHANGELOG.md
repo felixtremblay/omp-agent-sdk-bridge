@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-02
+
 ### Fixed
 - Keep `/btw` follow-up turns reusing their warm Claude mirror when Claude emits thinking blocks or multiple text blocks instead of rebuilding the mirror on every follow-up.
 - Deliver user steers interleaved between parallel tool results both live and when extending a rolled-back Claude mirror, without dropping later tool results as orphans.
