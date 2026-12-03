@@ -88,7 +88,7 @@ const BRIDGE_VERSION = (() => {
 	}
 })();
 const CLIENT_APP = `omp-agent-sdk-bridge/${BRIDGE_VERSION}`;
-const ISSUES_URL = "https://github.com/poog26/omp-agent-sdk-bridge/issues";
+const ISSUES_URL = "https://github.com/felixtremblay/omp-agent-sdk-bridge/issues";
 
 // Ensure log directories exist when debug is enabled
 if (DEBUG) {

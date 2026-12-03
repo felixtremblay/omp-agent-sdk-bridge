@@ -6,7 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.11.7-ft.1] - 2026-12-03
+## [1.0.0] - 2026-12-03
+
+### Changed
+- The fork numbers its releases independently of upstream, starting at 1.0.0, and never sends changes upstream. Bug-report, install and contact links point to the fork.
 
 ### Fixed
 - Install dependencies from each machine's configured npm registry. `bun.lock` replaces `package-lock.json`, which pinned every tarball to registry.npmjs.org and so failed behind a proxy that only allows a private mirror.

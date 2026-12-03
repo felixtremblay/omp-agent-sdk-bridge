@@ -4,7 +4,7 @@
 >
 > **If you've come across this repository:** don't install it blind. Ask your own Claude Opus 5.5 (for example in Claude Code) to integrate it for you. It can check that your OMP and Claude Code versions are compatible, set up the config for your plan, and verify that everything works on your machine, so you don't run into problems. You can paste this:
 >
-> *"Review https://github.com/poog26/omp-agent-sdk-bridge, then install and integrate it into my Oh My Pi setup. Check that my OMP and Claude Code versions are compatible, set up claude-bridge.json for my Claude plan, and verify it with a short test turn."*
+> *"Review https://github.com/felixtremblay/omp-agent-sdk-bridge, then install and integrate it into my Oh My Pi setup. Check that my OMP and Claude Code versions are compatible, set up claude-bridge.json for my Claude plan, and verify it with a short test turn."*
 
 An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-typescript) to run Claude as an OMP model provider. OMP keeps its TUI, tools, approvals, sessions and memory. Claude Code's unmodified binary handles each model turn under your own Claude login.
 
@@ -47,7 +47,7 @@ Usage limits on Pro/Max/Ultra *"assume ordinary, individual usage of Claude Code
 Install from `main` (recommended), so normal plugin upgrades receive the latest updates:
 
 ```bash
-omp plugin install git:github.com/poog26/omp-agent-sdk-bridge
+omp plugin install git:github.com/felixtremblay/omp-agent-sdk-bridge
 ```
 
 To update, run:
@@ -63,7 +63,7 @@ Restart OMP after upgrading to load the updated bridge. Updates are pulled when 
 From a local checkout:
 
 ```bash
-git clone https://github.com/poog26/omp-agent-sdk-bridge.git
+git clone https://github.com/felixtremblay/omp-agent-sdk-bridge.git
 omp plugin install ./omp-agent-sdk-bridge
 ```
 

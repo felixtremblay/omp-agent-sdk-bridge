@@ -5,6 +5,22 @@ login. Staying inside Anthropic's terms is the one hard requirement: a change th
 breaks a rule below does not ship, however useful it is. When a rule and a feature
 conflict, drop the feature or put it behind an API key.
 
+## This fork
+
+This repository is the user's fork of `poog26/omp-agent-sdk-bridge` (remote `upstream`).
+Nothing from it ever goes back upstream. This rule has no exceptions:
+
+- Never open pull requests, issues, discussions, reviews or comments on upstream, and never
+  push branches or tags to it, however small the change or however useful upstream might
+  find it. Don't suggest doing so either.
+- Upstream is read-only. When a fix or OMP compatibility change is needed, merge one of its
+  release tags into the fork (see CONTRIBUTING's "Upstream merges"). That is the only
+  interaction.
+- The fork versions its own releases (`1.x`, tags `vX.Y.Z` on `origin` only). Upstream's
+  numbers never decide the fork's.
+- Bug reports and contact links point at `felixtremblay/omp-agent-sdk-bridge`. Attribution
+  in `LICENSE`, `NOTICE` and `package.json`'s `author` stays as it is.
+
 The sources, re-read before any change that touches auth, the prompt, the child
 process or billing:
 

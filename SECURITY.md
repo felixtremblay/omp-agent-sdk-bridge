@@ -7,8 +7,8 @@ This project follows a rolling release model. Security fixes land on the latest
 
 | Version | Supported |
 | ------- | --------- |
-| 0.11.x  | Yes       |
-| < 0.11  | No        |
+| 1.x     | Yes       |
+| < 1.0   | No        |
 
 ## Reporting a vulnerability
 
@@ -16,7 +16,7 @@ Please **do not** open a public issue for security reports.
 
 Instead, use GitHub's private vulnerability reporting:
 **Security → Report a vulnerability** on
-<https://github.com/poog26/omp-agent-sdk-bridge>.
+<https://github.com/felixtremblay/omp-agent-sdk-bridge>.
 
 Include:
 - A description of the issue and its impact.

@@ -6,7 +6,7 @@ sizes are welcome — bug reports, docs fixes, and features alike.
 ## Getting set up
 
 ```bash
-git clone https://github.com/poog26/omp-agent-sdk-bridge.git
+git clone https://github.com/felixtremblay/omp-agent-sdk-bridge.git
 cd omp-agent-sdk-bridge
 bun install
 ```
@@ -73,13 +73,24 @@ To cut a release:
    then `gh release create vX.Y.Z --verify-tag` with that version's CHANGELOG section
    as the notes.
 
-### Fork releases
+### Upstream merges
 
-A fork that carries commits on top of upstream tags its releases `vX.Y.Z-ft.N`, where
-`X.Y.Z` is the upstream release the fork is based on. Bump `N` for each fork-only
-release (`npm version X.Y.Z-ft.N --no-git-tag-version`; the changelog heading is
-`## [X.Y.Z-ft.N]`, placed above upstream's `## [X.Y.Z]`). After merging a new upstream
-release, reset to `-ft.1`.
+This fork never sends anything upstream: no pull requests, issues or pushes (see
+[AGENTS.md](AGENTS.md)). It only merges upstream release tags, and numbers its own releases.
+
+Each clone sets the `upstream` remote up once so it can't be pushed to, so upstream tags stay
+out of the fork's tag list, and so `gh` targets the fork:
+
+```bash
+git remote set-url --push upstream DISABLED-never-push-upstream
+git config remote.upstream.tagOpt --no-tags
+git config --add remote.upstream.fetch '+refs/tags/*:refs/upstream-tags/*'
+gh repo set-default felixtremblay/omp-agent-sdk-bridge
+```
+
+To merge an upstream release: `git fetch upstream`, then `git merge upstream-tags/vX.Y.Z`.
+When the merge conflicts, keep the fork's `version` in `package.json`, its contact links and
+its CHANGELOG release sections.
 
 ## Reporting bugs
 
