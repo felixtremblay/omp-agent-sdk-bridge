@@ -7,7 +7,7 @@ import { askClaudeToolPolicy, resolveAskClaudeMode, READ_ONLY_TOOLS } from "../s
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "../src/omp-prompt.ts";
 import { convertPiMessages } from "../src/convert.ts";
 import { messageFingerprint } from "../src/history-fingerprint.ts";
-import { shortPath } from "../src/askclaude-ui.ts";
+import { formatToolAction, shortPath } from "../src/askclaude-ui.ts";
 
 // --- child env ---
 
@@ -216,7 +216,7 @@ test("shortPath shortens Windows and POSIX paths", () => {
 
 // --- OMP persona as Claude Code output style ---
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
 import { ensurePersonaStyle, personaBody } from "../src/persona-style.ts";
@@ -258,7 +258,7 @@ test("prompt cache TTL defaults to 5m for both buckets, can be 1h, or left to Cl
 });
 
 test("persisted thinking metadata does not invalidate the fingerprint of an open tool turn", () => {
-	const assistant = (content) => ({ role: "assistant", provider: "claude-bridge", content });
+	const assistant = (content) => ({ role: "assistant", provider: "claude-bridge", model: "claude-opus-5-5", content });
 	const thinking = { type: "thinking", thinking: "Inspect the file before changing it.", thinkingSignature: "signed" };
 	const text = { type: "text", text: "I'll read it first." };
 	const call = { type: "toolCall", id: "t1", name: "read", arguments: { path: "a", i: "Reading a" } };
@@ -269,14 +269,15 @@ test("persisted thinking metadata does not invalidate the fingerprint of an open
 
 test("history fingerprint detects changes to replayable signed thinking", () => {
 	const thinking = { type: "thinking", thinking: "Check the file.", thinkingSignature: "signed" };
-	const assistant = (block, source = { provider: "claude-bridge" }) => ({
-		role: "assistant", ...source, content: [block, { type: "text", text: "I'll check." }],
+	const assistant = (block, source = {}) => ({
+		role: "assistant", provider: "claude-bridge", model: "claude-opus-5-5", ...source, content: [block, { type: "text", text: "I'll check." }],
 	});
 	const original = messageFingerprint(assistant(thinking));
-	assert.equal(original, messageFingerprint(assistant(thinking, { api: "anthropic" })));
+	assert.equal(original, messageFingerprint(assistant(thinking, { provider: "claude-bridge", model: "claude-opus-5-5-1m" })));
 	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinking: "Check the directory." })));
 	assert.notEqual(original, messageFingerprint(assistant({ ...thinking, thinkingSignature: "different" })));
 	assert.notEqual(original, messageFingerprint(assistant(thinking, { provider: "other" })));
+	assert.notEqual(original, messageFingerprint(assistant(thinking, { model: "claude-sonnet-5-5" })));
 });
 
 test("history fingerprint ignores object key order but detects tool call rewrites", () => {
@@ -328,4 +329,129 @@ test("bun.lock pins versions but no registry host", async () => {
 	const lock = readFileSync(new URL("../bun.lock", import.meta.url), "utf8");
 	assert.deepEqual(lock.match(/https?:\/\/[^"\s]+/g) ?? [], []);
 	assert.match(lock, /"@anthropic-ai\/claude-agent-sdk": \["@anthropic-ai\/claude-agent-sdk@[^"]+", ""/);
+});
+
+test("omp-prompt scopes # Personality before Runtime, preserves H1 headings inside <generic-rules>, and ignores literal </project-context> inside repo files", () => {
+	// Rule with H1 heading + "# Personality" when user has no personality must not truncate rules or leak harness into personality.
+	const headNoPersona = [
+		"You are omp's trusted coding assistant.",
+		"",
+		"⁂ Runtime",
+		"# Skills & Rules",
+		"<generic-rules>",
+		"# My Rule Title",
+		"Always verify.",
+		"# Personality",
+		"Not a personality section.",
+		"</generic-rules>",
+		"<domain-rules>",
+		"- domain-a",
+		"</domain-rules>",
+		"",
+		"# Internal URLs",
+		"- skill://foo",
+		"",
+		"⁂ Tool Policy",
+		"harness stuff",
+	].join("\n");
+	const projectWithTags = [
+		"<project-context>",
+		"<repo-rules>",
+		'<file path="AGENTS.md">',
+		"Docs mention </project-context> and </critical> literally.",
+		"</file>",
+		"</repo-rules>",
+		"<workspace-roots>- /repo</workspace-roots>",
+		"</project-context>",
+		"",
+		"<critical>",
+		"- real critical harness block",
+		"</critical>",
+		"",
+		"USER APPEND",
+	].join("\n");
+	const parts = extractOmpPromptParts([headNoPersona, projectWithTags]);
+	assert.equal(parts.personality, undefined, "rule heading inside Runtime must not become personality");
+	assert.match(parts.skillsAndRules, /# My Rule Title/);
+	assert.match(parts.skillsAndRules, /<domain-rules>\n- domain-a\n<\/domain-rules>/);
+	assert.doesNotMatch(parts.skillsAndRules, /Internal URLs|Tool Policy/);
+	assert.match(parts.projectContext, /<workspace-roots>- \/repo<\/workspace-roots>\n<\/project-context>$/);
+	assert.equal(parts.appendText, "USER APPEND");
+	assert.doesNotMatch(composeAppend(parts), /real critical harness block/);
+
+	// "# Skills & Rules" inside PERSONALITY.md must not hijack Runtime's real # Skills & Rules.
+	const headWithShadow = [
+		"You are omp's trusted coding assistant.",
+		"",
+		"# Personality",
+		"Be warm.",
+		"# Skills & Rules",
+		"Fake section in persona.",
+		"",
+		"⁂ Runtime",
+		"# Skills & Rules",
+		"<skills>- real-skill</skills>",
+		"",
+		"# Internal URLs",
+	].join("\n");
+	const shadowParts = extractOmpPromptParts([headWithShadow, block1]);
+	assert.match(shadowParts.personality, /Fake section in persona/);
+	assert.match(shadowParts.skillsAndRules, /- real-skill/);
+	assert.doesNotMatch(shadowParts.skillsAndRules, /Fake section in persona/);
+});
+
+test("Windows child env handles mixed-case parent session vars, guards, and opt-outs", { skip: process.platform !== "win32" }, () => {
+	const env = ccChildEnv({ clientApp: "omp-agent-sdk-bridge/0.11.7", promptCacheTtl: "5m" }, {
+		ClaudeCode: "1",
+		traceparent: "00-abc",
+		claude_code_entrypoint: "cli",
+		disable_auto_compact: "0",
+		enable_claudeai_mcp_servers: "true",
+		claude_agent_sdk_client_app: "other/1.0",
+		claude_code_prompt_cache_ttl: "1h",
+		claude_code_enable_fine_grained_tool_streaming: "0",
+	});
+	const keys = Object.keys(env);
+	const byUpper = (name) => keys.filter((k) => k.toUpperCase() === name);
+	assert.deepEqual(byUpper("CLAUDECODE"), []);
+	assert.deepEqual(byUpper("TRACEPARENT"), []);
+	assert.deepEqual(byUpper("CLAUDE_CODE_ENTRYPOINT"), []);
+	assert.deepEqual(byUpper("DISABLE_AUTO_COMPACT"), ["DISABLE_AUTO_COMPACT"]);
+	assert.equal(env.DISABLE_AUTO_COMPACT, "1");
+	assert.deepEqual(byUpper("ENABLE_CLAUDEAI_MCP_SERVERS"), ["ENABLE_CLAUDEAI_MCP_SERVERS"]);
+	assert.equal(env.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
+	assert.deepEqual(byUpper("CLAUDE_AGENT_SDK_CLIENT_APP"), ["CLAUDE_AGENT_SDK_CLIENT_APP"]);
+	assert.equal(env.CLAUDE_AGENT_SDK_CLIENT_APP, "omp-agent-sdk-bridge/0.11.7");
+	assert.deepEqual(byUpper("CLAUDE_CODE_PROMPT_CACHE_TTL"), ["CLAUDE_CODE_PROMPT_CACHE_TTL"]);
+	assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
+	assert.deepEqual(byUpper("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"), ["claude_code_enable_fine_grained_tool_streaming"]);
+	assert.equal(env.claude_code_enable_fine_grained_tool_streaming, "0");
+});
+
+test("formatToolAction handles Agent without description and non-primitive description safely", () => {
+	assert.equal(formatToolAction({ name: "Agent", status: "running" }), "Agent");
+	assert.equal(formatToolAction({ name: "Agent", status: "complete", rawInput: { description: "Audit code" } }), "Agent(Audit code)");
+	const hostile = Object.create(null);
+	assert.equal(formatToolAction({ name: "Agent", status: "complete", rawInput: { description: hostile } }), "Agent");
+});
+
+test("persona style: cache hit refreshes mtime so active persona survives LRU pruning", () => {
+	const root = mkdtempSync(joinPath(tmpdir(), "ocb-persona-lru-"));
+	try {
+		const active = ensurePersonaStyle("# Personality\nActive persona.", root);
+		const stylesDir = joinPath(root, "output-styles");
+		const [activeFile] = readdirSync(stylesDir);
+		const activePath = joinPath(stylesDir, activeFile);
+		// Make active look old, then re-ensure it so its mtime refreshes before 8 other personas are written.
+		utimesSync(activePath, new Date(1000), new Date(1000));
+		assert.equal(ensurePersonaStyle("# Personality\nActive persona.", root).outputStyle, active.outputStyle);
+		for (let i = 0; i < 8; i++) {
+			const other = ensurePersonaStyle(`# Personality\nOther persona ${i}.`, root);
+			const otherFile = readdirSync(stylesDir).find((f) => f.includes(other.outputStyle.slice(-10)));
+			utimesSync(joinPath(stylesDir, otherFile), new Date(2000 + i * 1000), new Date(2000 + i * 1000));
+		}
+		assert.ok(readdirSync(stylesDir).includes(activeFile), "recently used active persona stays in cache");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

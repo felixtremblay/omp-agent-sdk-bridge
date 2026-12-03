@@ -106,46 +106,77 @@ export function authRouteNotice(env: NodeJS.ProcessEnv = process.env): string | 
 		`Set provider.billing to "subscription" to require SDK subscription metadata before sending a prompt.`;
 }
 
+function findEnvKey(env: NodeJS.ProcessEnv, name: string): string | undefined {
+	if (process.platform !== "win32") return Object.hasOwn(env, name) ? name : undefined;
+	const upper = name.toUpperCase();
+	let found: string | undefined;
+	for (const key in env) {
+		if (key.toUpperCase() === upper && (found === undefined || key < found)) found = key;
+	}
+	return found;
+}
+
+function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+	if (process.platform !== "win32") return env[name];
+	const upper = name.toUpperCase();
+	let bestKey: string | undefined;
+	for (const key in env) {
+		if (key.toUpperCase() !== upper || env[key] === undefined) continue;
+		if (bestKey === undefined || key < bestKey) bestKey = key;
+	}
+	return bestKey === undefined ? undefined : env[bestKey];
+}
+
+function deleteEnvKey(env: NodeJS.ProcessEnv, name: string): void {
+	if (process.platform !== "win32") {
+		delete env[name];
+		return;
+	}
+	const upper = name.toUpperCase();
+	for (const key in env) {
+		if (key.toUpperCase() === upper) delete env[key];
+	}
+}
+
+function setEnvKey(env: NodeJS.ProcessEnv, name: string, value: string): void {
+	deleteEnvKey(env, name);
+	env[name] = value;
+}
+
 export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const billing = opts.billing ?? "inherit";
 	const env: NodeJS.ProcessEnv = { ...parent };
-	if (parent.CLAUDECODE) for (const name of PARENT_SESSION_VARS) delete env[name];
-	let apiKeyName = "ANTHROPIC_API_KEY";
-	if (process.platform === "win32" && billing !== "inherit") {
-		// The copied environment is a plain object, unlike Windows' case-insensitive
-		// environment. Apply explicit billing choices to names, not their spelling.
-		for (const name in env) {
-			const normalized = name.toUpperCase();
-			if (billing === "subscription") {
-				if (NON_SUBSCRIPTION_AUTH_VARS.includes(normalized)) delete env[name];
-			} else if (normalized === "ANTHROPIC_API_KEY" && (!Object.hasOwn(env, apiKeyName) || name < apiKeyName)) {
-				apiKeyName = name;
-			}
-		}
-	} else if (billing === "subscription") {
-		for (const name of NON_SUBSCRIPTION_AUTH_VARS) delete env[name];
+	if (getEnvValue(env, "CLAUDECODE")) for (const name of PARENT_SESSION_VARS) deleteEnvKey(env, name);
+	if (billing === "subscription") {
+		for (const name of NON_SUBSCRIPTION_AUTH_VARS) deleteEnvKey(env, name);
 	}
-	if (billing === "apiKey" && !env[apiKeyName]) {
-		throw new Error(
-			'claude-bridge: provider.billing is "apiKey" but ANTHROPIC_API_KEY is not set. ' +
-			'Export a Claude Console key or choose a different billing mode.',
-		);
+	if (billing === "apiKey") {
+		const apiKeyName = findEnvKey(env, "ANTHROPIC_API_KEY") ?? "ANTHROPIC_API_KEY";
+		if (!env[apiKeyName]) {
+			throw new Error(
+				'claude-bridge: provider.billing is "apiKey" but ANTHROPIC_API_KEY is not set. ' +
+				'Export a Claude Console key or choose a different billing mode.',
+			);
+		}
 	}
 	// Identify the bridge in Claude Code's User-Agent, the way the Agent SDK documents
 	// for apps built on it. Requests stay honestly attributed; nothing is spoofed.
-	if (opts.clientApp) env.CLAUDE_AGENT_SDK_CLIENT_APP = opts.clientApp;
+	if (opts.clientApp) setEnvKey(env, "CLAUDE_AGENT_SDK_CLIENT_APP", opts.clientApp);
 	// Claude Code's documented TTL controls, for both of its request buckets (main
 	// conversation, and side requests such as titles). On a subscription it would
 	// otherwise write 1h entries, billed at 2x input against 1.25x for 5m; measured on
 	// real bridge sessions, 5m came out ~10% cheaper, misses from longer pauses included.
 	const ttl = opts.promptCacheTtl ?? "5m";
 	if (ttl !== "default") {
-		env.CLAUDE_CODE_PROMPT_CACHE_TTL = ttl;
-		env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL = ttl;
+		setEnvKey(env, "CLAUDE_CODE_PROMPT_CACHE_TTL", ttl);
+		setEnvKey(env, "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", ttl);
 	}
 	// NONESSENTIAL_TRAFFIC also stops Claude Code fetching the feature flag that turns on
 	// fine-grained tool streaming, so tool input (a write's content) would arrive in one
 	// piece after Claude finished generating it. An explicit "0" from the user still opts out.
-	env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING ??= "1";
-	return { ...env, ...CC_CHILD_ENV };
+	if (getEnvValue(env, "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING") === undefined) {
+		setEnvKey(env, "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", "1");
+	}
+	for (const [name, value] of Object.entries(CC_CHILD_ENV)) setEnvKey(env, name, value);
+	return env;
 }

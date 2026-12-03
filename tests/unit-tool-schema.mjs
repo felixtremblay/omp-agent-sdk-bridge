@@ -104,3 +104,36 @@ test("a schema without properties still lists an empty object", async () => {
 	assert.equal(listed.type, "object");
 	assert.deepEqual(listed.properties ?? {}, {});
 });
+
+test("root $ref, root properties + anyOf, and $ref/empty-object union branches preserve properties and required fields", async () => {
+	const rootRef = await serve({
+		$ref: "#/$defs/Input",
+		$defs: { Input: { type: "object", properties: { x: { type: "string" } }, required: ["x"] } },
+	});
+	assert.deepEqual(rootRef.listed.properties.x, { type: "string" });
+	assert.deepEqual(rootRef.listed.required, ["x"]);
+
+	const propsPlusUnion = await serve({
+		type: "object",
+		properties: { common: { type: "string" } },
+		required: ["common"],
+		anyOf: [
+			{ type: "object", properties: { a: { type: "string" } }, required: ["a"] },
+			{ type: "object", properties: { b: { type: "number" } }, required: ["b"] },
+		],
+	});
+	assert.deepEqual(propsPlusUnion.listed.properties.common, { type: "string" });
+	assert.deepEqual(propsPlusUnion.listed.properties.a, { type: "string" });
+	assert.deepEqual(propsPlusUnion.listed.properties.b, { type: "number" });
+	assert.deepEqual(propsPlusUnion.listed.required, ["common"]);
+
+	const refAndEmptyBranches = await serve({
+		anyOf: [
+			{ $ref: "#/$defs/A" },
+			{ type: "object" },
+		],
+		$defs: { A: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+	});
+	assert.deepEqual(refAndEmptyBranches.listed.properties.id, { type: "string" });
+	assert.deepEqual(refAndEmptyBranches.listed.required, []);
+});

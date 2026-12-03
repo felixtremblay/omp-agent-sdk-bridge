@@ -204,6 +204,19 @@ export class QueryMeter {
 
 // --- The ledger file ---
 
+function validKind(value: unknown): value is CallKind {
+	return typeof value === "string" && value.length > 0 && !Object.hasOwn(Object.prototype, value);
+}
+
+function nonNegative(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function validMiss(value: unknown): value is Miss {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value) &&
+		typeof (value as Miss).lost === "number" && Number.isFinite((value as Miss).lost) && (value as Miss).lost >= 0);
+}
+
 /** Entries from `sinceMs` on, from snapshots supplied oldest first. */
 export function parseLedger(snapshots: readonly string[], sinceMs = 0): LedgerEntry[] {
 	const entries: LedgerEntry[] = [];
@@ -211,8 +224,12 @@ export function parseLedger(snapshots: readonly string[], sinceMs = 0): LedgerEn
 		for (const line of text.split("\n")) {
 			if (!line) continue;
 			try {
-				const entry = JSON.parse(line) as LedgerEntry;
-				if (entry.ts >= sinceMs) entries.push(entry);
+				const entry = JSON.parse(line) as unknown;
+				if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+				const rec = entry as LedgerEntry;
+				if (typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts >= sinceMs && validKind(rec.kind)) {
+					entries.push(rec);
+				}
 			} catch { /* a torn last line from a crash */ }
 		}
 	}
@@ -235,17 +252,18 @@ export interface LedgerSummary {
 }
 
 export function summarizeLedger(entries: LedgerEntry[]): LedgerSummary {
-	const byKind: LedgerSummary["byKind"] = {};
+	const byKind: LedgerSummary["byKind"] = Object.create(null);
 	const misses: LedgerEntry[] = [];
 	const expectedMisses: LedgerEntry[] = [];
 	for (const e of entries) {
+		if (!e || typeof e !== "object" || !validKind(e.kind)) continue;
 		const t = (byKind[e.kind] ??= { records: 0, ...zeroTokens() });
 		t.records++;
-		t.input += e.input;
-		t.cacheRead += e.cacheRead;
-		t.cacheWrite += e.cacheWrite;
-		t.output += e.output;
-		if (e.miss) (e.miss.expected ? expectedMisses : misses).push(e);
+		t.input += nonNegative(e.input);
+		t.cacheRead += nonNegative(e.cacheRead);
+		t.cacheWrite += nonNegative(e.cacheWrite);
+		t.output += nonNegative(e.output);
+		if (validMiss(e.miss)) (e.miss.expected ? expectedMisses : misses).push(e);
 	}
 	const turns = byKind.turn;
 	const prompt = turns ? promptTokens(turns) : 0;
@@ -281,7 +299,8 @@ export function formatReport(summary: LedgerSummary, hours: number, ledgerPath: 
 	for (const kind of kinds) {
 		const t = summary.byKind[kind]!;
 		const unit = kind === "turn" || kind === "warm" ? "req" : kind === "unattributed" ? "diff" : "turn";
-		lines.push(`  ${KIND_LABELS[kind].padEnd(18)} ${String(t.records).padStart(5)} ${unit.padEnd(4)}  ` +
+		const label = Object.hasOwn(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind;
+		lines.push(`  ${label.padEnd(18)} ${String(t.records).padStart(5)} ${unit.padEnd(4)}  ` +
 			`read ${formatTokens(t.cacheRead).padStart(6)}  write ${formatTokens(t.cacheWrite).padStart(6)}  ` +
 			`in ${formatTokens(t.input).padStart(5)}  out ${formatTokens(t.output).padStart(6)}`);
 	}

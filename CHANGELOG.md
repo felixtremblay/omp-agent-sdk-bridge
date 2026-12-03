@@ -8,9 +8,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Install dependencies from each machine's configured npm registry. `bun.lock` replaces `package-lock.json`, which pinned every tarball to registry.npmjs.org and so failed behind a proxy that only allows a private mirror.
-- Keep tool results in the running Claude query when OMP adds display metadata such as thinking duration, stream index or traced intent. Changes to the actual conversation still invalidate the mirror.
+- Keep tool results in the running Claude query when OMP reorders the keys of a tool call's arguments. Changes to the actual conversation still invalidate the mirror.
 - Stop a private Auto-Learn capture if it requests a tool outside its capture permissions, instead of repeatedly asking Claude to continue. Normal conversations retain their tools.
 - Fork the main conversation's Claude session for OMP's Auto-Learn capture turns instead of rebuilding it, so each capture reads the cached conversation rather than writing it again.
+
+## [0.11.7] - 2026-12-02
+
+### Fixed
+- Keep `/btw` follow-up turns reusing their warm Claude mirror when Claude emits thinking blocks or multiple text blocks instead of rebuilding the mirror on every follow-up.
+- Deliver user steers interleaved between parallel tool results both live and when extending a rolled-back Claude mirror, without dropping later tool results as orphans.
+- Replace a live parked tool-round query when OMP changes active tools, projected system prompt, or working directory mid-turn, and retire persistent parked queries before compaction, `/tree`, or a fresh prompt rebuilds the mirror.
+- Keep streaming state, tool calls, and cache-write TTL splits clean when Claude Code replaces a cut-off response with a second `message_start` or replays deferred steers in a continuation query.
+- Rebind `AbortSignal` across persistent tool-result turns, finish aborts during async `onPayload` dispatch cleanly as aborted, and close an idle-EOF race in `--no-session` follow-ups.
+- Rebuild from all prior messages when OMP history shortens without a compaction/tree event, and require a completed query before skipping trailing assistant messages in shared AskClaude mirrors.
+- Omit empty text blocks paired with images in converted `tool_result` arrays, preserve root `$ref`, `properties` + `anyOf`/`oneOf`, and empty-object union branches in MCP tool schemas, and avoid false `sessionId drift` warnings on metadata-bounded Claude JSONL files.
+- Scope OMP prompt extraction so `# Personality` only reads before `Runtime`, H1 headings inside `<generic-rules>` do not truncate skills and rules, and literal `</project-context>`/`</critical>` text inside repository files does not truncate project context or leak harness reminders.
+- Honor Windows case-insensitive environment-variable names when stripping parent Claude Code session variables, enforcing child guards, and respecting user fine-grained tool streaming opt-outs.
+- Stop stripping OMP tools matching `askClaude.name` when AskClaude is disabled, isolate AskClaude's top-level text and stop reason from subagent stream events, and guard malformed `Agent` descriptions in AskClaude status updates.
+- Stop arming plan-limit wait classification on allowed Extra Usage turns or stale earlier rejections once a window returns to allowed.
+- Harden usage storage and `/claude-usage` against unknown or malformed ledger entries, locked concurrent Windows reads/renames, and persona output-style atomic writes/LRU eviction.
+- Clarify in the README and config comments that AskClaude never forwards OMP's Skills & Rules section.
+- Keep tool rounds and follow-up turns in the same Claude conversation when OMP adds or re-times non-outbound block metadata such as `thinking.duration` (fixes repeated session rebuilds and cache misses on every tool call in OMP 19.4+).
+- Report the requested OMP model to provider hooks when the initiating session's Claude context window is not yet known.
+- Keep API refusals and raw provider errors out of shared AskClaude history while retaining that an affected tool did not run.
+- After `/move`, AskClaude follows the destination workspace’s settings without gaining permissions beyond those approved when the tool was registered.
+- Include compaction summaries, branch summaries, and model-visible journal notes in shared AskClaude history.
+- Keep imported tool-call IDs valid and distinct when rebuilding or extending Claude history, so recorded results still answer the right calls.
+- Preserve signed and redacted Claude thinking across compatible history rebuilds, without replaying thinking from replaced replies or rewritten history.
+- Keep tool rounds in the same Claude conversation when OMP adds a tool-intent label, including under `--no-session`.
+- Preserve the arguments of registered tools that replace a built-in tool, such as `read`.
+- Keep Claude billing verification and Extra Usage policy tied to the OMP session that started the request.
+- Keep disabled project and append text out of Claude's persona and skill instructions.
+- Apply model and thinking changes at a tool boundary without rerunning completed tools. If no transcript is available, report that the turn cannot resume.
+- Cancel side requests still waiting to dispatch when their OMP session closes.
+- Create imported and recovered Claude transcripts with owner-only permissions on POSIX.
+- Keep AskClaude progress and replies working when Claude returns malformed checklist items.
+- Keep AskClaude from reading another workspace's instructions. Delegation omits OMP skills and rules when it can't read them through the calling session.
+- Keep a cancelled cache refresh's usage out of the next conversation. The bridge ledger still records the charge.
+- Show Claude all required arguments for tools whose input schema combines object schemas with `allOf`.
+- Keep usage ledger entries queued while another OMP process is reading the ledger, instead of dropping them after a short wait.
 - Keep ordinary `--no-session` follow-ups in the same unsaved Claude conversation without creating a transcript.
 - Report cache-refresh usage already received before cancellation without renewing the cache, and respect OMP's streaming refresh spend limit.
 - Retain separate Usage windows for a verified Claude login even when Claude omits the key-source field.

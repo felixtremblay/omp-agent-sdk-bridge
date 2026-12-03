@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
+import { verifyWrittenSession } from "../src/session-verify.ts";
 import { convertPiMessages } from "../src/convert.ts";
 
 // A throwaway Claude config dir; sessionPath reads CLAUDE_CONFIG_DIR at call time.
@@ -48,11 +49,23 @@ test("after a completed query, CC's own records stay byte-for-byte and OMP's new
 });
 
 test("after an abort, the bytes measured at the turn's start are kept in a fresh session", () => {
-	writeCc(JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
+	const oldPath = writeCc(JSON.stringify({ type: "user", sessionId: sid, uuid: "late", message: { role: "user", content: "[Request interrupted by user]" } }) + "\n");
 	const state = { sessionId: sid, cursor: 2, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), needsRebuild: true, forceRotate: true };
-	const result = extendCleanSession(state, [...history, omp("assistant", "")], cwd, importTail);
+	const umask = process.platform === "win32" ? undefined : process.umask(0o022);
+	const oldMode = statSync(oldPath).mode;
+	let result;
+	try {
+		result = extendCleanSession(state, [...history, omp("assistant", "")], cwd, importTail);
+	} finally {
+		if (umask !== undefined) process.umask(umask);
+	}
 	assert.notEqual(result.sessionId, sid, "an orphan writer may still flush to the old id");
-	const text = readFileSync(sessionPath(result.sessionId, cwd), "utf-8");
+	const path = sessionPath(result.sessionId, cwd);
+	if (umask !== undefined) {
+		assert.equal(statSync(path).mode & 0o777, 0o600, "rotated mirrors are private even under umask 022");
+		assert.equal(statSync(oldPath).mode, oldMode, "do not change the original transcript's permissions");
+	}
+	const text = readFileSync(path, "utf-8");
 	assert.ok(text.includes("CC-ONLY ATTACHMENT"));
 	assert.ok(text.includes("second question"));
 	assert.ok(!text.includes("[Request interrupted by user]"), "records after the turn start are dropped");
@@ -154,4 +167,51 @@ test("after an abort at a tool round, CC's records for the round are kept and OM
 	assert.deepEqual(answer.message.content.map((b) => [b.tool_use_id, b.content, Boolean(b.is_error)]), [["toolu_a", "result a", false], ["toolu_b", "aborted", true]]);
 	assert.deepEqual(rest.map((r) => r.message.role), ["assistant"]);
 	assert.ok(!records.some((r) => r.uuid === "a2" || r.uuid === "late"), "records after the clean point are dropped");
+});
+
+test("extendCleanSession keeps all parallel toolResults when a steer is interleaved between them", () => {
+	writeCc(roundText);
+	const messages = [
+		{ role: "user", content: "first question" },
+		{ role: "assistant", content: [{ type: "text", text: "first answer" }] },
+		{ role: "user", content: "current question" },
+		{ role: "assistant", content: [{ type: "text", text: "reading both" }, { type: "toolCall", id: "toolu_a", name: "read", arguments: {} }, { type: "toolCall", id: "toolu_b", name: "read", arguments: {} }] },
+		{ role: "toolResult", toolCallId: "toolu_a", content: [{ type: "text", text: "result a" }], isError: false },
+		{ role: "user", content: "interleaved steer" },
+		{ role: "toolResult", toolCallId: "toolu_b", content: [{ type: "text", text: "result b" }], isError: false },
+		{ role: "assistant", content: [{ type: "text", text: "after steer" }] },
+	];
+	let capturedAnswered = [];
+	const result = extendCleanSession({
+		sessionId: sid, cursor: 7, cleanCursor: 2, cleanBytes: Buffer.byteLength(ccText), needsRebuild: true, forceRotate: true,
+		toolRounds: [{ cursor: 4, toolUseIds: ["toolu_a", "toolu_b"] }],
+	}, messages, cwd, (session, tail, answered = []) => {
+		capturedAnswered = answered;
+		session.importMessages(convertPiMessages(tail).anthropicMessages);
+	});
+	assert.equal(capturedAnswered.length, 2);
+	const records = readFileSync(sessionPath(result.sessionId, cwd), "utf-8").trim().split("\n").map(JSON.parse);
+	const [answer, steerRec, replyRec] = records.slice(result.keptRecords);
+	assert.deepEqual(
+		answer.message.content.map((b) => [b.tool_use_id, b.content]),
+		[["toolu_a", "result a"], ["toolu_b", "result b"]],
+		"both tool results answer the kept tool_use records without dropping toolu_b as an orphan",
+	);
+	assert.equal(steerRec.message.role, "user");
+	assert.equal(steerRec.message.content, "interleaved steer");
+	assert.equal(replyRec.message.role, "assistant");
+});
+
+test("verifyWrittenSession skips metadata records without sessionId and handles 0-record files", () => {
+	const file = join(ccDir, "verify-meta.jsonl");
+	writeFileSync(file, [
+		JSON.stringify({ type: "file-history-snapshot", messageId: "m0" }),
+		JSON.stringify({ type: "user", sessionId: sid, uuid: "u1", message: { role: "user", content: "hi" } }),
+		JSON.stringify({ type: "summary", summary: "done" }),
+	].join("\n") + "\n");
+	assert.deepEqual(verifyWrittenSession(file, sid, 3), []);
+
+	const emptyFile = join(ccDir, "verify-empty.jsonl");
+	writeFileSync(emptyFile, "");
+	assert.deepEqual(verifyWrittenSession(emptyFile, sid, 0), []);
 });

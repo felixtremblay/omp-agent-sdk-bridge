@@ -167,6 +167,35 @@ export function explainPlanLimit(message: string, resetsAtMs: number | undefined
 	return `${message}\n${ompPlanLimitHint(resetsAtMs, now)}`;
 }
 
+/**
+ * Track the active rate-limit stop across a query's typed rate_limit_event frames.
+ * Allowed Extra Usage (isUsingOverage + allowExtraUsage + overageStatus !== "rejected")
+ * does not arm a stop, and a later allowed event for the same window (or unqualified)
+ * clears a stale stop so unrelated errors are not misclassified as plan-limit waits.
+ */
+export function nextRateLimitStop(
+	current: SDKRateLimitInfo | undefined,
+	info: SDKRateLimitInfo,
+	allowExtraUsage: boolean,
+): SDKRateLimitInfo | undefined {
+	if (info.errorCode === "credits_required") return info;
+	if (isExtraUsage(info)) {
+		if (!allowExtraUsage || info.overageStatus === "rejected") return info;
+		if (!current || !info.rateLimitType || !current.rateLimitType || info.rateLimitType === current.rateLimitType) {
+			return undefined;
+		}
+		return current;
+	}
+	if (info.status === "rejected") return info;
+	if (info.status === "allowed" || info.status === "allowed_warning") {
+		if (!current || !info.rateLimitType || !current.rateLimitType || info.rateLimitType === current.rateLimitType) {
+			return undefined;
+		}
+		return current;
+	}
+	return current;
+}
+
 /** Use only the rejecting query's typed observation, never the usage panel. */
 export function explainRateLimitFailure(message: string, info?: SDKRateLimitInfo): string {
 	if (info?.errorCode === "credits_required") {

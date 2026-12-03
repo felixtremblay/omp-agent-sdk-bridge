@@ -1,26 +1,28 @@
 import { StringEnum, Type, calculateCost, getModels, type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool, type Usage } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import * as piAi from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
+import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import * as piTui from "@oh-my-pi/pi-tui";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { createSession, deleteSession, getClaudeDir, repairToolPairing } from "cc-session-io";
+import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, type ToolRound } from "./session-extend.js";
+import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
-import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
-import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
+import { PROVIDER_ID, messageContentToText, convertPiMessages, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
+import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { isSideConversation } from "./side-conversation.js";
@@ -32,18 +34,17 @@ import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
 import { authRouteNotice, ccChildEnv, checkBillingRoute, promptCacheSeconds } from "./child-env.js";
-import { planThinking, type ThinkingPlan } from "./effort.js";
+import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
 import { subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
-import { buildUsageReport, loadUsageState, recordUsageObservation } from "./usage-report.js";
+import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, rateLimitNotice } from "./rate-limit.js";
+import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
-import { appendLedger, readLedger, updateUsageState } from "./usage-storage.js";
-import { instructionReader, INSTRUCTION_READ_TOOL } from "./instruction-reader.js";
+import { appendLedger, readLedger, readUsageState, updateUsageState } from "./usage-storage.js";
 
 // OMP 19.2 replaced pi-tui: `Text` is gone and renderers return rows objects instead.
 // The width helpers exist only on 19.2+, so their absence selects the older `Text` path.
@@ -146,27 +147,30 @@ const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
 	read: "read", write: "write", edit: "edit", bash: "bash",
 };
 
-// Base (unsuffixed) models projected from OMP's Anthropic catalog: the bundled one until
-// the extension loads, then OMP's live catalog as of its last refresh (liveAnthropicCatalog).
-let MODELS = buildModels(getModels("anthropic"));
-let providerSettings: NonNullable<Config["provider"]> = {};
-let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false, contextWindow: "auto" };
-
-function resolveModel(input: string) {
-	return _resolveModel(MODELS, input);
+type ProviderSettings = Readonly<NonNullable<Config["provider"]>>;
+interface ProviderBinding {
+	readonly settings: ProviderSettings;
+	readonly longContext: LongContextSettings;
+	readonly models: Array<ThinkingModel & { id: string; contextWindow: number }>;
 }
 
-/** Catalog window for a registered (possibly "-1m"/"-200k") id; decides the window of models the bridge has no measurement for. */
-function catalogWindow(registeredId: string): number | undefined {
-	const { baseId } = parseVariantId(registeredId);
-	return MODELS.find((m) => m.id === baseId)?.contextWindow;
+function longContextFor(settings: ProviderSettings): LongContextSettings {
+	return {
+		plan: settings.plan ?? "pro",
+		longContextExtraUsage: settings.longContextExtraUsage ?? false,
+		contextWindow: settings.contextWindow ?? "auto",
+		forceTwoHundredK: settings.forceTwoHundredK,
+	};
 }
 
-function cliModelFor(model: { id: string }): string {
-	return claudeCodeModelId(model, longContextSettings, catalogWindow(model.id));
+function cliModelFor(model: { id: string }, { models, longContext }: ProviderBinding): string {
+	const { baseId } = parseVariantId(model.id);
+	const catalogWindow = models.find((m) => m.id === baseId)?.contextWindow;
+	return claudeCodeModelId(model, longContext, catalogWindow);
 }
 
 function childEnv(): NodeJS.ProcessEnv {
+	const { settings: providerSettings } = bridgeSession().provider;
 	return ccChildEnv({ billing: providerSettings.billing, clientApp: CLIENT_APP, promptCacheTtl: providerSettings.promptCacheTtl });
 }
 
@@ -174,12 +178,12 @@ interface StartedQuery {
 	sdkQuery: Query;
 	accountInfo(): Promise<AccountInfo | undefined>;
 	ready?: Promise<boolean>;
-	reportLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined;
+	reportLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLimitInfo): SDKRateLimitInfo | undefined;
 }
 
 /** Explicit billing holds input until this subprocess reports its route. Usage
  * observations share that metadata request where applicable but never control it. */
-function startQuery(args: Parameters<typeof query>[0], billing = providerSettings.billing ?? "inherit"): StartedQuery {
+function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession().provider.settings.billing ?? "inherit"): StartedQuery {
 	const input = args.prompt;
 	const gated = async function* () {
 		// A transport may pull synchronously inside query(), before ready is assigned.
@@ -198,7 +202,7 @@ function startQuery(args: Parameters<typeof query>[0], billing = providerSetting
 	void ready?.catch(() => {});
 	let path: string | undefined;
 	const env = args.options?.env ?? process.env;
-	return { sdkQuery, ready, accountInfo, reportLimit(info) {
+	return { sdkQuery, ready, accountInfo, reportLimit(info, current) {
 		if (info) {
 			path ??= usageStatePath(env, args.options?.cwd);
 			const seenAt = Date.now();
@@ -206,7 +210,7 @@ function startQuery(args: Parameters<typeof query>[0], billing = providerSetting
 				updateUsageState(path!, (state) => recordUsageObservation(state, info, owner, seenAt));
 			});
 		}
-		return reportRateLimit(info);
+		return reportRateLimit(info, current);
 	} };
 }
 
@@ -222,6 +226,7 @@ function startQuery(args: Parameters<typeof query>[0], billing = providerSetting
 //     system block, so commits and staging don't bust the prompt cache.
 const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
 function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string } = {}) {
+	const { settings: providerSettings } = bridgeSession().provider;
 	return {
 		claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 		autoMemoryEnabled: providerSettings.autoMemoryEnabled ?? false,
@@ -246,6 +251,7 @@ function usageStatePath(env: NodeJS.ProcessEnv, cwd = process.cwd()): string {
 }
 function personaStyleFor(personality: string | undefined, forward: ForwardSettings): PersonaStyle | undefined {
 	if (!personality || forward.personality === false) return undefined;
+	const { settings: providerSettings } = bridgeSession().provider;
 	if (providerSettings.claudeOutputStyle || providerSettings.personaAs === "append") return undefined;
 	try {
 		return ensurePersonaStyle(personality, PERSONA_PLUGIN_DIR);
@@ -281,6 +287,8 @@ interface SessionState {
 	cwd: string;
 	history: readonly string[];
 	finalAssistant?: string;
+	/** Alternate accepted fingerprints for the final assistant turn (e.g. /btw visible-text replay). */
+	finalAssistantAlt?: readonly string[];
 	// Force the next syncSharedSession call down the REBUILD path. Set when
 	// pi has mutated its messages array out from under us (compact, tree
 	// navigation) or after an abort left the JSONL in an indeterminate state.
@@ -326,7 +334,7 @@ interface WarmRecipe {
 
 const DEFAULT_SESSION_KEY = "default";
 class BridgeSession {
-	askClaudeToolName = "AskClaude";
+	askClaudeToolName?: string;
 	sessions = new Map<string, SessionState>();
 	warmRecipe?: WarmRecipe;
 	warmRevision = 0;
@@ -342,10 +350,15 @@ class BridgeSession {
 	settings?: ompSettings.Settings;
 	epoch = 0;
 	closed = false;
+	detached?: BridgeSession;
+
+	constructor(readonly provider: ProviderBinding, readonly isDetached = false) {}
 }
 
 const bridgeScope = new AsyncLocalStorage<BridgeSession>();
-const detachedSession = new BridgeSession();
+let testSession: BridgeSession | undefined;
+/** The most recent detached (no OMP session) owner, so tests can inspect its mirrors. */
+let lastDetachedSession: BridgeSession | undefined;
 // The host invokes the binding's hook in this scope. Replacing the payload
 // cannot change which runner executes the hook.
 const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
@@ -353,7 +366,7 @@ type NotifyDispatch = () => Promise<void>;
 const byProviderState = new WeakMap<object, BridgeSession>();
 
 function bridgeSession(): BridgeSession {
-	return bridgeScope.getStore() ?? detachedSession;
+	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [] }, true));
 }
 
 interface SessionSlot { s: SessionState | null }
@@ -366,17 +379,25 @@ function sessionSlot(key: string): SessionSlot {
 }
 
 
-// Convert pi messages to Anthropic API format for session import.
-// Lossy: non-Anthropic thinking blocks are dropped (no valid signature), and only
-// text/image/toolCall block types are handled. If all blocks in an assistant message
-// are filtered, the message is dropped — which can create invalid sequences (e.g.
-// two user messages in a row, or tool_result without preceding tool_use).
+function* retainedToolIds(session: Session) {
+	for (const record of session.messages) {
+		if (record.type !== "assistant") continue;
+		for (const block of record.message.content) {
+			if (block.type === "tool_use") yield block.id;
+		}
+	}
+}
+
 function convertAndImportMessages(
-	session: ReturnType<typeof createSession>,
+	session: Session,
 	messages: Context["messages"],
 	customToolNameToSdk?: Map<string, string>,
+	modelId?: string,
+	rewriteAt?: number,
 ): void {
-	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, customToolNameToSdk);
+	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, {
+		customToolNameToSdk, retainedToolIds: retainedToolIds(session), modelId, rewriteAt,
+	});
 
 	debug(`convertAndImportMessages: ${messages.length} pi msgs → ${anthropicMessages.length} anthropic msgs`);
 	debug(`convertAndImportMessages: imported roles:`, anthropicMessages.map((m, i) => {
@@ -400,7 +421,7 @@ function convertAndImportMessages(
 /** OMP carries results in history, including on the first call after reopening. */
 function toolResultTail(messages: Context["messages"]) {
 	const { results, stopIdx } = _extractAllToolResults(messages);
-	if (!results.length) return { results, ids: undefined };
+	if (!results.length) return { results, ids: undefined, stopIdx };
 	const assistant = messages[stopIdx];
 	const ids = new Set(results.map((result) => result.toolCallId));
 	const calls = assistant?.role === "assistant"
@@ -410,7 +431,7 @@ function toolResultTail(messages: Context["messages"]) {
 		callIds.size !== ids.size || calls.some((call) => !ids.has(call.id))) {
 		throw new Error("claude-bridge: tool results do not match the preceding tool calls.");
 	}
-	return { results, ids };
+	return { results, ids, stopIdx };
 }
 
 const CAPTURE_OPENING = "Automated capture turn — not a user reply; user has not responded to your previous turn.";
@@ -484,6 +505,11 @@ function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockPar
 	return hasImage ? blocks : null;
 }
 
+function emptyUsage(): Usage {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+}
+
 function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
 	return {
 		role: "assistant",
@@ -491,8 +517,7 @@ function newAssistantOutput(model: Model<any>, text: string, stopReason: Assista
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		usage: emptyUsage(),
 		stopReason,
 		...(errorMessage ? { errorMessage } : {}),
 		timestamp: Date.now(),
@@ -576,6 +601,10 @@ async function runCacheWarm(
 	stream: AssistantMessageEventStream,
 ): Promise<void> {
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
+	const journal = owner.ctx?.sessionManager;
+	const journalId = journal?.getSessionId();
+	const leafId = journal?.getLeafId();
 	const output = newAssistantOutput(model, "", "stop");
 	let sdkQuery: Query | undefined;
 	let startedAt: number | undefined;
@@ -627,7 +656,7 @@ async function runCacheWarm(
 			if (cancelled) break;
 			if (message.type === "rate_limit_event") {
 				const info = message.rate_limit_info;
-				limit = started.reportLimit(info) ?? limit;
+				limit = started.reportLimit(info, limit);
 				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 					owner.warmBlocked.add(recipe.sessionKey);
 					close();
@@ -667,13 +696,22 @@ async function runCacheWarm(
 		owner.stopQueries.delete(cancel);
 		signal?.removeEventListener("abort", cancel);
 		recipe.cancel = undefined;
+		const sameJournal = !journal || (journal.getSessionId() === journalId && journal.getLeafId() === leafId);
+		if (!sameJournal) {
+			output.stopReason = "aborted";
+			output.errorMessage = "Operation aborted";
+		}
 		if (startedAt !== undefined) {
 			const { input, output: generated, cacheRead, cacheWrite } = output.usage;
 			debug(`cache-warm: ${output.stopReason} cacheRead=${cacheRead} cacheWrite=${cacheWrite} output=${generated}`);
 			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: recipe.sessionKey.slice(-8),
 				input, output: generated, cacheRead, cacheWrite, ...(output.stopReason === "stop" ? {} : { aborted: true }) },
-				owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
+				sameJournal && owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
 		}
+		// OMP journals the result against its current leaf. If it moved,
+		// keep the charge only in the ledger, including for the partial
+		// message OMP retains on cancellation.
+		if (!sameJournal) output.usage = emptyUsage();
 		markStreamComplete(stream);
 		if (output.stopReason === "stop") {
 			stream.push({ type: "done", reason: "stop", message: output });
@@ -699,13 +737,14 @@ async function runOneShot(
 		try { sdkQuery?.close(); } catch {}
 	};
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
 	owner.stopQueries.add(onAbort);
 
 	try {
 		const prompt = oneShotPrompt(context.messages);
 		if (typeof prompt === "string" && !prompt.trim()) throw new Error("claude-bridge: one-shot call has an empty prompt");
 		const cwd = (options as { cwd?: string } | undefined)?.cwd ?? process.cwd();
-		const cliModel = cliModelFor(model);
+		const cliModel = cliModelFor(model, owner.provider);
 		const thinking = planThinking(model as any, options ?? {});
 		const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 		const extraArgs: Record<string, string | null> = {};
@@ -775,7 +814,7 @@ async function runOneShot(
 				if (resultUsage) recordCall({ ts: startedAt, kind: "one-shot", model: model.id, ...tokensFromReport(resultUsage) });
 			} else if (message.type === "rate_limit_event") {
 				const info = message.rate_limit_info;
-				limit = started.reportLimit(info) ?? limit;
+				limit = started.reportLimit(info, limit);
 				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 					errorText = EXTRA_USAGE_STOP_MESSAGE;
 					try { sdkQuery.close(); } catch {}
@@ -819,14 +858,13 @@ async function runOneShot(
 }
 
 /** Update the panel and return only the typed event relevant to a stopped query. */
-function reportRateLimit(info: SDKRateLimitInfo | undefined): SDKRateLimitInfo | undefined {
-	if (!info) return undefined;
+function reportRateLimit(info: SDKRateLimitInfo | undefined, current?: SDKRateLimitInfo): SDKRateLimitInfo | undefined {
+	if (!info) return current;
 	debug(`rate_limit_event: status=${info.status} window=${info.rateLimitType ?? "-"} resetsAt=${info.resetsAt ?? "-"} utilization=${info.utilization ?? "-"} overage=${isExtraUsage(info)}`);
-	const { ctx, rateLimitTracker } = bridgeSession();
+	const { ctx, rateLimitTracker, provider: { settings: providerSettings } } = bridgeSession();
 	const notice = rateLimitNotice(info, rateLimitTracker, ctx?.model?.provider);
 	if (notice) ctx?.ui?.notify(notice.message, notice.level);
-	if (info.status === "rejected" || info.errorCode === "credits_required" || (isExtraUsage(info) && !providerSettings.allowExtraUsage)) return info;
-	return undefined;
+	return nextRateLimitStop(current, info, Boolean(providerSettings.allowExtraUsage));
 }
 
 // --- Usage ledger (usage-ledger.ts) ---
@@ -851,7 +889,7 @@ function callFingerprint(system: unknown, tools: Tool[], thinking: unknown): Fin
 
 /** Ledger an observation; conversation requests also get cache-miss diagnostics. */
 function recordCall(entry: LedgerEntry, sessionKey?: string, fingerprint?: Fingerprint): void {
-	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions } = bridgeSession();
+	const { ctx, lastCalls, rewrittenSessions, rolledBackSessions, provider: { settings: providerSettings } } = bridgeSession();
 	if (sessionKey !== undefined) {
 		const prev = lastCalls.get(sessionKey);
 		// "default" leaves the lifetime to Claude Code, which uses 1h on a plan.
@@ -995,10 +1033,12 @@ function syncSharedSession(
 	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
 	if (slot.s && !replaceActiveQuery) {
 		const state = slot.s;
-		const prefixLength = Math.min(priorMessages.length, state.cursor);
-		if (!historyMatches(state.history, history, prefixLength) ||
-			(state.finalAssistant !== undefined && priorMessages.length >= state.cursor &&
-				(priorMessages.length === state.cursor || state.finalAssistant !== history[state.cursor]))) {
+		const matchesFinal = (fp: string) =>
+			state.finalAssistant === fp || (state.finalAssistantAlt?.includes(fp) ?? false);
+		if (priorMessages.length < state.cursor ||
+			!historyMatches(state.history, history, state.cursor) ||
+			(state.finalAssistant !== undefined &&
+				(priorMessages.length === state.cursor || !matchesFinal(history[state.cursor])))) {
 			slot.s = { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined, completed: false };
 			const { lastCalls, rewrittenSessions } = bridgeSession();
 			if (lastCalls.has(key)) rewrittenSessions.set(key, "OMP changed the outbound conversation history");
@@ -1023,10 +1063,10 @@ function syncSharedSession(
 	if (!replaceActiveQuery && slot.s && !slot.s.needsRebuild && priorMessages.length >= slot.s.cursor) {
 		const missed = priorMessages.slice(slot.s.cursor);
 		const trailingAssistantOnly =
-			missed.length === 1 && (missed[0] as { role?: string }).role === "assistant";
+			Boolean(slot.s.completed) && missed.length === 1 && (missed[0] as { role?: string }).role === "assistant";
 		if (missed.length === 0 || trailingAssistantOnly) {
 			slot.s = {
-				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined,
+				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined, finalAssistantAlt: undefined,
 				cleanBytes: bytes, cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
 			};
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
@@ -1034,20 +1074,11 @@ function syncSharedSession(
 			return { sessionId: slot.s.sessionId, path: "reuse" };
 		}
 	}
-	// Only reachable when needsRebuild is false — user-facing history rewrites
-	// (/compact, session_tree, /new, fork) always set needsRebuild or clear
-	// slot.s before the next syncSharedSession call. In practice this
-	// fires only for isolated compact-summary subprocesses.
-	if (!replaceActiveQuery && slot.s && !slot.s.needsRebuild && priorMessages.length < slot.s.cursor) {
-		debug(`Case 1 synthetic: clean start for shorter context, preserving shared session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
-		debug(`syncResult: path=clean-start preserve-shared sessionId=${slot.s.sessionId} cursor=${slot.s.cursor}`);
-		return { sessionId: null, path: "clean-start", preserveSharedSession: true };
-	}
 
 	// EXTEND path: OMP's history before `cursor` is unchanged (no compaction or
 	// tree move), so keep CC's own records for it and convert only the rest.
 	if (!replaceActiveQuery && slot.s && priorMessages.length >= slot.s.cursor) {
-		const extended = extendCleanSession(slot, key, priorMessages, cwd, history, customToolNameToSdk);
+		const extended = extendCleanSession(slot, key, priorMessages, cwd, history, customToolNameToSdk, modelId);
 		if (extended) return extended;
 	}
 
@@ -1091,8 +1122,8 @@ function syncSharedSession(
 		...(targetId ? { sessionId: targetId } : {}),
 		...(modelId ? { model: modelId } : {}),
 	});
-	convertAndImportMessages(session, priorMessages, customToolNameToSdk);
-	session.save();
+	convertAndImportMessages(session, priorMessages, customToolNameToSdk, modelId);
+	writeNewMirror(session);
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
 	if (previousSessionId && !preserveId && !replaceActiveQuery) removeMirror(previousSessionId, cwd);
@@ -1117,11 +1148,26 @@ function extendCleanSession(
 	cwd: string,
 	history: readonly string[],
 	customToolNameToSdk?: Map<string, string>,
+	modelId?: string,
 ): SyncResult | undefined {
 	const state = slot.s;
 	if (!state) return undefined;
 	try {
-		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail) => convertAndImportMessages(session, tail, customToolNameToSdk));
+		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail, answeredResults = []) => {
+			if (!tail.length) return;
+			let rewriteAt = -Infinity;
+			const tailSet = new Set<unknown>(tail);
+			for (const msg of priorMessages) {
+				if (tailSet.has(msg)) continue;
+				const marker = thinkingRewriteAt(msg);
+				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
+			}
+			for (const msg of answeredResults) {
+				const marker = thinkingRewriteAt(msg);
+				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
+			}
+			convertAndImportMessages(session, tail, customToolNameToSdk, modelId, rewriteAt);
+		});
 		if (!result) return undefined;
 		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
 		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
@@ -1169,14 +1215,8 @@ function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Co
 
 // @internal
 export const __test = {
-	resetSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		detachedSession.sessions.delete(key);
-	},
-	setSharedSession(state: SessionState | null, key: string = DEFAULT_SESSION_KEY) {
-		sessionSlot(key).s = state;
-	},
 	getSharedSession(key: string = DEFAULT_SESSION_KEY) {
-		return detachedSession.sessions.get(key) ?? null;
+		return (lastDetachedSession ?? bridgeSession()).sessions.get(key) ?? null;
 	},
 	syncSharedSession,
 	processStreamEvent,
@@ -1204,17 +1244,19 @@ const SDK_KEY_RENAMES: Record<string, Record<string, string>> = {
 	write: { file_path: "path" },
 	edit:  { file_path: "path", old_string: "oldText", new_string: "newText", old_text: "oldText", new_text: "newText" },
 };
+const kSdkToolName = Symbol("sdkToolName");
 
-// Maps SDK tool args to pi tool args via key renaming + pass-through.
-// Pi's own prepareArguments hooks handle any structural transforms (e.g. edit oldText/newText → edits[]).
+// Map native SDK keys only. Namespaced MCP calls already use the OMP tool schema.
+// OMP's prepareArguments handles any further structural transforms (e.g. edit).
 function mapToolArgs(
-	toolName: string, args: Record<string, unknown> | undefined,
+	sdkToolName: string, args: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
 	const input = args ?? {};
-	const renames = SDK_KEY_RENAMES[toolName.toLowerCase()];
+	const renames = SDK_KEY_RENAMES[sdkToolName.toLowerCase()];
+	if (!renames) return input;
 	const result: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(input)) {
-		const piKey = renames?.[key] ?? key;
+		const piKey = renames[key] ?? key;
 		if (!(piKey in result)) result[piKey] = value; // first alias wins
 	}
 	// No injected bash timeout: OMP 18's bash applies its own default, and a value
@@ -1281,7 +1323,10 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 	const mcpTools = tools.map((tool) => ({
 		name: tool.name,
 		description: tool.description,
-		inputSchema: jsonSchemaToZodSchema(tool.parameters),
+		// Project root intersections for Claude's tools/list; OMP still
+		// validates calls against the original schema.
+		inputSchema: jsonSchemaToZodSchema(tool.parameters && "allOf" in tool.parameters && Array.isArray(tool.parameters.allOf)
+			? normalizeAnthropicToolSchema(tool.parameters) : tool.parameters),
 		handler: async (): Promise<McpResult> => {
 			if (queryCtx.toolsDisabled) return { isError: true, content: [{ type: "text", text: SIDE_TOOL_ERROR }] };
 			if (queryCtx.autoLearnCapture && !isCaptureTool(tool.name)) {
@@ -1365,6 +1410,11 @@ function responseText(c: QueryContext): string {
 	return text;
 }
 
+function dropResponseProtectedThinking(c: QueryContext): void {
+	const { responseStart, turnOutput } = c;
+	turnOutput!.content = turnOutput!.content.filter((block, index) => index < responseStart || !isProtectedThinking(block));
+}
+
 function toolArguments(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -1446,6 +1496,16 @@ function finalizeCurrentStream(c: QueryContext, stopReason?: string): void {
 	c.currentPiStream = null;
 }
 
+function clearOpenBlockIndices(c: QueryContext): void {
+	for (const block of c.turnBlocks) {
+		if (block.index !== undefined) delete block.index;
+		if (block.type === "toolCall") {
+			clearStreamingPartialJson(block);
+			delete block[kSdkToolName];
+		}
+	}
+}
+
 /** Maps Anthropic stream events to OMP stream events (text, thinking, toolcall).
  *  On message_stop with tool_use: ends currentPiStream so pi can execute the tool. */
 function processStreamEvent(
@@ -1458,14 +1518,24 @@ function processStreamEvent(
 	const event = (message as SDKMessage & { event: any }).event;
 
 	if (event?.type === "message_start") {
+		if (c.streamedResponse && !c.streamedStop) {
+			c.turnOutput.content = c.turnOutput.content.filter((block, index) =>
+				index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
+		}
+		clearOpenBlockIndices(c);
 		c.responseStart = c.turnBlocks.length;
 		c.streamResponseId = event.message?.id;
 		c.streamedResponse = true;
 		c.streamedStop = false;
 		c.replacementPrefix = undefined;
+		c.turnSawToolCall = false;
 		c.turnToolCallIds = [];
 		c.nextHandlerIdx = 0;
-		if (event.message?.usage) updateUsage(c.turnOutput, event.message.usage, model);
+		if (event.message?.usage) {
+			delete (c.turnOutput.usage as UsageTarget).cttl;
+			delete (c.turnOutput.usage as UsageTarget).reasoning;
+			updateUsage(c.turnOutput, event.message.usage, model);
+		}
 		return;
 	}
 
@@ -1483,6 +1553,9 @@ function processStreamEvent(
 		} else if (event.content_block?.type === "thinking") {
 			c.turnBlocks.push({ type: "thinking", thinking: "", thinkingSignature: "", index: event.index });
 			c.currentPiStream!.push({ type: "thinking_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
+		} else if (event.content_block?.type === "redacted_thinking") {
+			// The start frame contains the whole opaque block; there is no UI delta.
+			c.turnBlocks.push({ type: "redactedThinking", data: event.content_block.data });
 		} else if (event.content_block?.type === "tool_use") {
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(event.content_block.id);
@@ -1493,6 +1566,7 @@ function processStreamEvent(
 				name: mapToolName(event.content_block.name, customToolNameToPi),
 				arguments: (event.content_block.input as Record<string, unknown>) ?? {},
 				index: event.index,
+				[kSdkToolName]: event.content_block.name,
 			};
 			setStreamingPartialJson(toolBlock, "");
 			c.turnBlocks.push(toolBlock);
@@ -1504,7 +1578,7 @@ function processStreamEvent(
 	}
 
 	if (event?.type === "content_block_delta") {
-		const index = c.turnBlocks.findIndex((b: any) => b.index === event.index);
+		const index = c.turnBlocks.findIndex((b: any, i: number) => i >= c.responseStart && b.index === event.index);
 		const block = c.turnBlocks[index];
 		if (!block) return;
 		if (event.delta?.type === "text_delta" && block.type === "text") {
@@ -1518,7 +1592,7 @@ function processStreamEvent(
 			setStreamingPartialJson(block, partialJson);
 			const parsed = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
 			if (parsed) {
-				block.arguments = mapToolArgs(block.name, parsed.value);
+				block.arguments = mapToolArgs(block[kSdkToolName], parsed.value);
 				block[kStreamingLastParseLen] = parsed.parsedLen;
 			}
 			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
@@ -1531,7 +1605,7 @@ function processStreamEvent(
 	}
 
 	if (event?.type === "content_block_stop") {
-		const index = c.turnBlocks.findIndex((b: any) => b.index === event.index);
+		const index = c.turnBlocks.findIndex((b: any, i: number) => i >= c.responseStart && b.index === event.index);
 		const block = c.turnBlocks[index];
 		if (!block) return;
 		if (block.type === "text") {
@@ -1545,7 +1619,8 @@ function processStreamEvent(
 			clearStreamingPartialJson(block);
 			if (!args) return; // retain the unfinished marker, never publish a preview as final
 			delete block.index;
-			block.arguments = mapToolArgs(block.name, args);
+			block.arguments = mapToolArgs(block[kSdkToolName], args);
+			delete block[kSdkToolName];
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
@@ -1602,7 +1677,9 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		c.replacementPrefix = responseText(c);
 		c.streamedResponse = false;
 		c.turnSawToolCall = false;
-		output.content = output.content.filter((block) => block.type !== "toolCall");
+		output.content = output.content.filter((block, index) =>
+			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
+		clearOpenBlockIndices(c);
 	}
 	if (assistantMsg.stop_reason != null) {
 		output.stopReason = mapStopReason(assistantMsg.stop_reason);
@@ -1624,11 +1701,18 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			emitTextBlock(stream, output, text);
 		} else if (block.type === "thinking") {
 			ensureTurnStarted(c);
-			c.turnBlocks.push({ type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.signature ?? "" });
+			c.turnBlocks.push({
+				type: "thinking", thinking: block.thinking ?? "",
+				...(c.replacementPrefix === undefined ? { thinkingSignature: block.signature } : {}),
+			});
 			const idx = c.turnBlocks.length - 1;
 			c.currentPiStream?.push({ type: "thinking_start", contentIndex: idx, partial: c.turnOutput });
 			if (block.thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c.turnOutput });
 			c.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c.turnOutput });
+		} else if (block.type === "redacted_thinking") {
+			if (c.replacementPrefix !== undefined) continue;
+			ensureTurnStarted(c);
+			c.turnBlocks.push({ type: "redactedThinking", data: block.data });
 		} else if (block.type === "tool_use") {
 			// A fallback is delivered one block at a time with no documented
 			// tool-batch boundary. It is unsafe to release just its first call.
@@ -1642,7 +1726,7 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			const args = toolArguments(block.input);
 			c.turnBlocks.push({
 				type: "toolCall", id: block.id, name,
-				arguments: args ? mapToolArgs(name, args) : {},
+				arguments: args ? mapToolArgs(block.name, args) : {},
 				...(args ? {} : { index: -1 }), // invalid final input
 			});
 			const idx = c.turnBlocks.length - 1;
@@ -1673,6 +1757,7 @@ async function consumeQuery(
 	meter: QueryMeter,
 ): Promise<{ capturedSessionId?: string }> {
 	const { sdkQuery } = started;
+	const { settings: providerSettings } = bridgeSession().provider;
 	let capturedSessionId: string | undefined;
 	let completed = false;
 	const memory = queryCtx.memory;
@@ -1696,7 +1781,7 @@ async function consumeQuery(
 		}
 		if (message.type === "rate_limit_event") {
 			const info = message.rate_limit_info;
-			queryCtx.rateLimitStop = started.reportLimit(info) ?? queryCtx.rateLimitStop;
+			queryCtx.rateLimitStop = started.reportLimit(info, queryCtx.rateLimitStop);
 			if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 				queryCtx.extraUsageBlocked = true;
 				onExtraUsage();
@@ -1755,6 +1840,7 @@ async function consumeQuery(
 					const checkReplacement = (queryCtx.streamedResponse && !queryCtx.streamedStop) || queryCtx.replacementPrefix !== undefined;
 					if (!emitted || checkReplacement) {
 						if (!message.result.startsWith(emitted)) throw new Error(REPLACEMENT_MISMATCH);
+						if (queryCtx.streamedResponse && !queryCtx.streamedStop) dropResponseProtectedThinking(queryCtx);
 						ensureTurnStarted(queryCtx);
 						emitTextBlock(queryCtx.currentPiStream, queryCtx.turnOutput, message.result.slice(emitted.length));
 					}
@@ -1772,7 +1858,7 @@ async function consumeQuery(
 				if (completed && memory && !queryCtx.resultError && !queryCtx.deferredUserMessages.length) {
 					memory.finalAssistant = messageFingerprint(queryCtx.turnOutput);
 					memory.idle = true;
-					memory.setSignal(undefined);
+					queryCtx.setSignal?.(undefined);
 					finalizeCurrentStream(queryCtx, reason);
 				} else if (completed && memory) {
 					queryCtx.promptStream?.end();
@@ -1793,6 +1879,7 @@ async function consumeQuery(
 		!queryCtx.extraUsageBlocked && !queryCtx.terminalToolTurn && !queryCtx.resultError) {
 		queryCtx.resultError = INCOMPLETE_STREAM;
 	}
+	if (memory) memory.idle = false;
 
 	// A request cut off by an abort or error still used the plan.
 	meter.close();
@@ -1815,12 +1902,18 @@ function newestHistoryRewrite(messages: Context["messages"]): number {
 	return newest;
 }
 
-/** Messages OMP appended after this turn's tool results (steers), as content blocks. */
-function steerBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
-	let i = messages.length;
-	while (i > 0 && (messages[i - 1].role === "user" || messages[i - 1].role === "developer")) i--;
+/** Messages OMP appended during/after this turn's tool results (steers), as content blocks. */
+function steerBlocks(messages: Context["messages"], fromIndex?: number): ContentBlockParam[] | null {
+	let slice: Context["messages"];
+	if (fromIndex !== undefined) {
+		slice = messages.slice(fromIndex).filter((m) => m.role === "user" || m.role === "developer");
+	} else {
+		let i = messages.length;
+		while (i > 0 && (messages[i - 1].role === "user" || messages[i - 1].role === "developer")) i--;
+		slice = messages.slice(i);
+	}
 	const blocks: ContentBlockParam[] = [];
-	for (const m of messages.slice(i)) {
+	for (const m of slice) {
 		const content = (m as { content?: unknown }).content;
 		if (typeof content === "string") {
 			if (content.trim()) blocks.push({ type: "text", text: content });
@@ -1903,32 +1996,42 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 
 /** Provider entry point. Pi calls this for each new prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. */
-function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
 	const providerState = options?.providerSessionState;
 	let owner = providerState && byProviderState.get(providerState);
+	let dispatchEpoch = owner?.epoch;
 	const fail = (error: unknown) => {
-		const reason = options?.signal?.aborted || owner?.closed ? "aborted" : "error";
+		const reason = options?.signal?.aborted || owner?.closed || owner?.epoch !== dispatchEpoch ? "aborted" : "error";
 		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, reason === "aborted" ? "Operation aborted" : errorMessage(error)) });
 		markStreamComplete(stream);
 		stream.end();
 	};
 	const notify: NotifyDispatch | undefined = options?.onPayload && (async () => {
 		options.signal?.throwIfAborted();
-		// The Agent SDK owns the wire payload. This describes the dispatch but
-		// cannot be used to rewrite Claude Code's request.
-		await options.onPayload!({ model: cliModelFor(model) }, model, options.signal);
+		// The SDK owns the wire payload. Until this hook identifies the owner,
+		// report only the OMP request, not another binding's effective CLI model.
+		const payload = owner ? { model: cliModelFor(model, owner.provider) } : { requestedModel: model.id };
+		await options.onPayload!(payload, model, options.signal);
 		options.signal?.throwIfAborted();
+		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
 	});
 	const run = (dispatch?: NotifyDispatch) => {
 		options?.signal?.throwIfAborted();
 		if (owner?.closed) throw new Error("Session ended");
-		return bridgeScope.run(owner ?? detachedSession, () => streamOwnedTurn(model, context, options, stream, dispatch));
+		if (!owner && !registration.detached) {
+			registration.detached = new BridgeSession(registration.provider, true);
+			registration.detached.askClaudeToolName = registration.askClaudeToolName;
+		}
+		const session = owner ?? registration.detached!;
+		if (!owner) lastDetachedSession = session;
+		return bridgeScope.run(session, () => streamOwnedTurn(model, context, options, stream, dispatch));
 	};
 	if (notify && !owner && !options?.signal?.aborted) {
 		const binding: { owner?: BridgeSession } = {};
 		void bindingScope.run(binding, notify).then(() => {
 			owner = binding.owner;
+			dispatchEpoch = owner?.epoch;
 			if (providerState && owner) byProviderState.set(providerState, owner);
 			return run();
 		}).catch(fail);
@@ -1941,6 +2044,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 async function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, dispatch?: NotifyDispatch): Promise<AssistantMessageEventStream> {
 	const owner = bridgeSession();
 	const { ctx, activeQueryContexts, pendingToolRecoveries } = owner;
+	const { settings: providerSettings } = owner.provider;
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
 	const lastMsg = context.messages[context.messages.length - 1];
 	const choice = options?.toolChoice;
@@ -1949,7 +2053,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
 	const persistent = ctx?.sessionManager
 		? Boolean(ctx.sessionManager.getSessionFile())
-		: owner === detachedSession && !options?.providerSessionState && !options?.onPayload;
+		: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
 	if (options?.maxTokens !== undefined || options?.prewarm) {
 		const recipe = persistent && !sideRequest && !options.prewarm && options.maxTokens === 1
 			? readyWarmRecipe(owner, model) : undefined;
@@ -1990,7 +2094,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	debug(`provider: streamClaudeAgentSdk called, activeContexts=${activeQueryContexts.size}, lastMsgRole=${lastMsgRole}`);
 
 	const pendingRecovery = pendingToolRecoveries.get(sessionKey);
-	const { results: allResults, ids: resultIds } = toolResultTail(context.messages);
+	const { results: allResults, ids: resultIds, stopIdx: resultStopIdx } = toolResultTail(context.messages);
 	const resultCtx = contextForToolResults(sessionKey, resultIds);
 	// A replacement query must keep the capture policy even if the incoming
 	// history no longer contains the capture prompt.
@@ -2007,13 +2111,36 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (unsupportedChoice) {
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
+	// The live SDK child cannot change its model, thinking plan, cwd, system prompt, or tools mid-query.
+	const cliModel = cliModelFor(model, owner.provider);
+	const thinking = planThinking(model, options ?? {});
+	const cwd = options?.cwd ?? process.cwd();
+	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
+	const forward = forwardSettings(providerSettings.forward);
+	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
+		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
+	const projectedAppend = composeAppend(promptParts, usesOutputStyle ? { ...forward, personality: false } : forward);
+	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
+	const planFingerprint = callFingerprint(
+		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
+		mcpTools,
+		[thinkingOptions(thinking), thinking.display],
+	);
+	const runningPlan = resultCtx?.modelPlan;
 	// OMP can rewrite the already-dispatched prefix, including a tool call,
 	// without changing its length or emitting a compaction stamp.
 	const history = context.messages.map(messageFingerprint);
 	const historyRewriteAt = newestHistoryRewrite(context.messages);
 	const replacement = resultCtx && (historyRewriteAt > resultCtx.historyRewriteAt ||
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
-		resultCtx.toolAssistant !== history[resultCtx.history.length]) ? resultCtx.retire : undefined;
+		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
+		runningPlan?.cliModel !== cliModel ||
+		runningPlan.thinking.effort !== thinking.effort ||
+		runningPlan.thinking.disabled !== thinking.disabled ||
+		runningPlan.thinking.display !== thinking.display ||
+		(runningPlan.cwd !== undefined && runningPlan.cwd !== cwd) ||
+		(runningPlan.systemKey !== undefined && runningPlan.systemKey !== planFingerprint.system) ||
+		(runningPlan.toolsKey !== undefined && runningPlan.toolsKey !== planFingerprint.tools)) ? resultCtx.retire : undefined;
 
 	// --- Tool result delivery ---
 	// Pi appends tool results to context and calls back. Extract this turn's results
@@ -2023,22 +2150,37 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		claimCurrentPiStream(stream, "tool-result", resultCtx);
 		resultCtx.resetTurnState(model);
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
-		resultCtx.memory?.setSignal(options?.signal);
+		resultCtx.setSignal?.(options?.signal);
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
-		// A message the user sent while the tool ran (OMP appends it after the tool
+		// A message the user sent while the tool ran (OMP appends it after or between tool
 		// results). It is written into Claude Code's open input *before* the tool
 		// results are released, so Claude Code takes it in at this tool boundary and
 		// answers it mid-turn, as a native agent would. Without this, Claude only saw
 		// e.g. "Wait interrupted by message." and went back to waiting.
-		const steer = lastMsgRole === "user" ? steerBlocks(context.messages) : null;
+		const steer = steerBlocks(context.messages, resultStopIdx + 1);
+		const dispatchEpoch = owner.epoch;
 		const retire = resultCtx.retire;
 		void deliverToolResults(resultCtx, allResults, steer, dispatch).catch((error) => {
 			if (!resultCtx.activeQuery) return;
+			const sessionEnded = owner.closed || owner.epoch !== dispatchEpoch;
+			const aborted = sessionEnded || resultCtx.aborted || Boolean(options?.signal?.aborted);
 			const mirror = slot.s;
-			if (mirror && mirror.sessionId === resultCtx.mirrorSessionId) {
+			if (!sessionEnded && mirror && mirror.sessionId === resultCtx.mirrorSessionId) {
 				slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };
 			}
 			retire?.();
+			if (aborted && !resultCtx.extraUsageBlocked) {
+				if (resultCtx.turnOutput) {
+					resultCtx.turnOutput.stopReason = "aborted";
+					resultCtx.turnOutput.errorMessage = "Operation aborted";
+				}
+				const activeStream = resultCtx.currentPiStream;
+				activeStream?.push({ type: "error", reason: "aborted", error: resultCtx.turnOutput ?? newAssistantOutput(model, "", "aborted", "Operation aborted") });
+				markStreamComplete(activeStream);
+				activeStream?.end();
+				resultCtx.currentPiStream = null;
+				return;
+			}
 			failTurn(resultCtx, sessionKey, errorMessage(error));
 		});
 		if (slot.s && slot.s.sessionId === resultCtx.mirrorSessionId) slot.s = { ...slot.s, cursor: history.length, history };
@@ -2066,9 +2208,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	pendingToolRecoveries.delete(sessionKey);
 
-	const cwd = options?.cwd ?? process.cwd();
-	const promptParts = hasProjectPrompt ? extractOmpPromptParts(requestPrompt) : { customText: systemPromptText(requestPrompt) };
-	const thinking = planThinking(model, options ?? {});
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
 			model.id, cwd, choice === "none", thinking, promptParts, context.tools, providerSettings,
@@ -2094,7 +2233,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				active.deliveredToolIds = undefined;
 				active.turnToolCallIds = [];
 				active.nextHandlerIdx = 0;
-				memory.setSignal(options?.signal);
+				active.setSignal?.(options?.signal);
 				void active.promptStream!.push(userMessage(content)).catch(() => {});
 				return stream;
 			}
@@ -2108,10 +2247,21 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
 	queryCtx.autoLearnCapture = autoLearnCapture;
+	queryCtx.modelPlan = { cliModel, thinking, cwd, systemKey: planFingerprint.system, toolsKey: planFingerprint.tools };
 	if (replacement) {
 		const mirror = slot.s;
 		if (mirror) slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };
 		replacement();
+	}
+	// Retire any leftover parked query for this session key before syncing/rebuilding its mirror.
+	for (const active of [...activeQueryContexts]) {
+		if (active.sessionKey === sessionKey && !active.currentPiStream) {
+			const mirror = slot.s;
+			if (mirror && mirror.sessionId === active.mirrorSessionId) {
+				slot.s = { ...mirror, needsRebuild: true, forceRotate: true, completed: false };
+			}
+			active.retire?.();
+		}
 	}
 	claimCurrentPiStream(stream, "fresh-query", queryCtx);
 	queryCtx.resetTurnState(model);
@@ -2119,7 +2269,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.historyRewriteAt = historyRewriteAt;
 	queryCtx.history = history;
 
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
 	// OMP's Auto-Learn capture names the main conversation as its promptCacheKey.
 	const cacheKey = (options as { promptCacheKey?: string } | undefined)?.promptCacheKey;
 	const forkSource = persistent && !sideRequest && cacheKey && cacheKey !== sessionKey && !slot.s &&
@@ -2132,7 +2281,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	try {
 		env = childEnv();
 		if (persistent) {
-			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModelFor(model), sessionKey, replacement !== undefined, history, forkSource);
+			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
 			if (context.messages.length !== 1 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2181,7 +2330,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.toolsDisabled = sideRequest || noTools;
 	const mcpServers = noTools ? undefined : buildMcpServers(mcpTools, queryCtx);
 	// OMP's persona, skills/rules, project context and append text, verbatim.
-	const forward = forwardSettings(providerSettings.forward);
 	const personaStyle = personaStyleFor(promptParts.personality, forward);
 	// With the persona delivered as the output style, don't append it a second time.
 	const systemPromptAppend = composeAppend(promptParts, personaStyle ? { ...forward, personality: false } : forward);
@@ -2189,8 +2337,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const strictMcpConfigEnabled = noTools || autoLearnCapture || providerSettings.strictMcpConfig !== false;
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 
-	// cliModel is the id sent to Claude Code (may carry [1m]); model.id is OMP's picker id.
-	const cliModel = cliModelFor(model);
 	// replay-user-messages: Claude Code echoes each input message it takes in, which
 	// is how the bridge knows a steer was consumed and the input may be closed.
 	const extraArgs: Record<string, string | null> = { model: cliModel, "replay-user-messages": null };
@@ -2231,7 +2377,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 		...makeCliDebugOptions("provider"),
 	};
-	if (freshSessionId && !syncResult.preserveSharedSession) {
+	if (freshSessionId) {
 		const previous = slot.s;
 		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
@@ -2267,10 +2413,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let retired = false;
 	let mirrorId = freshSessionId ?? resumeSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
-	if (dispatch) {
-		await dispatch();
-		if (owner.epoch !== epoch) throw new Error("Session ended before dispatch");
-	}
+	if (dispatch) await dispatch();
 	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
 	const { sdkQuery, ready } = started;
 	let turnSignal: AbortSignal | undefined;
@@ -2315,10 +2458,11 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.activeQuery = null;
 		promptStream.end();
 		queryCtx.retire = undefined;
+		queryCtx.setSignal = undefined;
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
-		if (persistent && mirrorId && !retired && (ephemeral || syncResult.preserveSharedSession)) {
-			if (slot.s?.sessionId === mirrorId && ephemeral) slot.s = null;
+		if (persistent && mirrorId && !retired && ephemeral) {
+			if (slot.s?.sessionId === mirrorId) slot.s = null;
 			removeMirror(mirrorId, cwd);
 		}
 	};
@@ -2344,8 +2488,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		if (signal?.aborted) onAbort();
 		else signal?.addEventListener("abort", onAbort, { once: true });
 	};
+	queryCtx.setSignal = setSignal;
 	if (memoryKey) {
-		queryCtx.memory = { requestKey: memoryKey, idle: false, setSignal };
+		queryCtx.memory = { requestKey: memoryKey, idle: false };
 	}
 	owner.stopQueries.add(onAbort);
 	setSignal(options?.signal);
@@ -2410,7 +2555,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			}
 
 			// --- Capture session ID ---
-			if (persistent && mirrorId && !syncResult.preserveSharedSession && !ephemeral) {
+			if (persistent && mirrorId && !ephemeral) {
 				const sessionId = mirrorId;
 				const cursor = queryCtx.history.length;
 				debug(`provider: query done, sessionId=${sessionId}, cursor=${cursor}`);
@@ -2422,7 +2567,21 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				while (queryCtx.deferredUserMessages.length > 0 && !wasAborted) {
 					const steerPrompt = queryCtx.deferredUserMessages.shift()!;
 					debug(`provider: replaying deferred user message (${steerPrompt.length} chars)`);
-					queryCtx.resetTurnState(model);
+					if (queryCtx.turnStarted && queryCtx.turnOutput) {
+						clearOpenBlockIndices(queryCtx);
+						queryCtx.responseStart = queryCtx.turnBlocks.length;
+						queryCtx.streamResponseId = undefined;
+						queryCtx.streamedResponse = false;
+						queryCtx.streamedStop = false;
+						queryCtx.replacementPrefix = undefined;
+						queryCtx.turnSawToolCall = false;
+						queryCtx.turnToolCallIds = [];
+						queryCtx.nextHandlerIdx = 0;
+						queryCtx.terminalToolTurn = false;
+						queryCtx.turnOutput.stopReason = "stop";
+					} else {
+						queryCtx.resetTurnState(model);
+					}
 
 					const resumeId = slot.s?.sessionId;
 					if (!resumeId) throw new Error("claude-bridge: cannot replay an undelivered steer without a saved transcript.");
@@ -2438,13 +2597,25 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
 
 					const contMeter = newTurnMeter("continuation");
+					const stopContExtraUsage = () => {
+						for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Stopped: Extra Usage" }], isError: true }); }
+						queryCtx.pendingToolCalls.clear();
+						queryCtx.pendingResults.clear();
+						try { contQuery.close(); } catch {}
+					};
 					try {
 						await continuationReady;
-						const { capturedSessionId: contSid } = await consumeQuery(continuation, customToolNameToPi, model, () => retired || wasAborted, queryCtx, () => { try { contQuery.close(); } catch {} }, contMeter);
+						const { capturedSessionId: contSid } = await consumeQuery(continuation, customToolNameToPi, model, () => retired || wasAborted || epoch !== owner.epoch, queryCtx, stopContExtraUsage, contMeter);
 						if (retired) return;
 						if (wasAborted || epoch !== owner.epoch) throw new Error("Operation aborted");
-						if (queryCtx.extraUsageBlocked || queryCtx.resultError || queryCtx.terminalToolTurn) {
-							throw new Error(queryCtx.resultError ?? (queryCtx.extraUsageBlocked ? EXTRA_USAGE_STOP_MESSAGE : INCOMPLETE_STREAM));
+						if (queryCtx.extraUsageBlocked || queryCtx.resultError) {
+							throw new Error(queryCtx.resultError ?? EXTRA_USAGE_STOP_MESSAGE);
+						}
+						if (queryCtx.terminalToolTurn) {
+							if (slot.s?.sessionId === queryCtx.mirrorSessionId) slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
+							teardown();
+							finalizeCurrentStream(queryCtx, "length");
+							return;
 						}
 						const sid = contSid ?? resumeId;
 						slot.s = { ...slot.s, sessionId: sid, cursor: queryCtx.history.length, cwd, history: queryCtx.history, completed: true };
@@ -2454,13 +2625,32 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 					}
 				}
 			} finally {
-				queryCtx.activeQuery = sdkQuery;
+				if (!tornDown) queryCtx.activeQuery = sdkQuery;
 			}
 			if (slot.s?.completed && slot.s.sessionId === queryCtx.mirrorSessionId && queryCtx.turnOutput) {
 				slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
 				slot.s.finalUuid = queryCtx.lastAssistantUuid;
+				if (isSideConversation(sessionKey)) {
+					// OMP's /btw replays only concatenated visible text without thinking blocks.
+					const visible = queryCtx.turnOutput.content
+						.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+						.map((b) => b.text)
+						.join("");
+					const trimmed = visible.trim();
+					const alts: string[] = [];
+					if (visible) alts.push(messageFingerprint({ ...queryCtx.turnOutput, content: [{ type: "text", text: visible }] }));
+					if (trimmed && trimmed !== visible) alts.push(messageFingerprint({ ...queryCtx.turnOutput, content: [{ type: "text", text: trimmed }] }));
+					slot.s.finalAssistantAlt = alts.length ? alts : undefined;
+				} else {
+					slot.s.finalAssistantAlt = undefined;
+				}
 			}
 			if (retired) return;
+			if (queryCtx.memory && queryCtx.currentPiStream) {
+				teardown();
+				failTurn(queryCtx, sessionKey, INCOMPLETE_STREAM);
+				return;
+			}
 
 			teardown();
 			const mirror = slot.s;
@@ -2481,7 +2671,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			debug(`provider: query error, model=${cliModel}, aborted=${wasAborted}`);
 			const sessionEnded = epoch !== owner.epoch;
 			const aborted = sessionEnded || wasAborted;
-			if (!sessionEnded && slot.s?.sessionId === queryCtx.mirrorSessionId && !syncResult.preserveSharedSession) {
+			if (!sessionEnded && slot.s?.sessionId === queryCtx.mirrorSessionId) {
 				slot.s = { ...slot.s, needsRebuild: true, forceRotate: true, completed: false };
 			}
 			queryCtx.deferredUserMessages = [];
@@ -2563,13 +2753,14 @@ async function promptAndWait(
 	},
 ): Promise<string> {
 	const owner = bridgeSession();
+	const { settings: providerSettings } = owner.provider;
 	const epoch = owner.epoch;
 	if (signal?.aborted || owner.closed) throw new Error("AskClaude cancelled");
 	const cwd = options.cwd;
 	const requestedModel = options.model ?? "opus";
-	const model = resolveModel(requestedModel);
+	const model = resolveModel(owner.provider.models, requestedModel);
 	const modelId = model?.id ?? requestedModel;
-	const cliModel = model ? cliModelFor(model) : modelId;
+	const cliModel = model ? cliModelFor(model, owner.provider) : modelId;
 
 	// Shared mode: give Claude OMP's current history. Synced into a mirror of its own
 	// (never the provider's: AskClaude only runs when another provider is active, so
@@ -2580,16 +2771,16 @@ async function promptAndWait(
 		if (!options.sessionId) throw new Error("AskClaude shared context requires an OMP session identity");
 		const contextWithPrompt = [...options.context, { role: "user" as const, content: prompt, timestamp: Date.now() }];
 		const sessionKey = `askclaude:${options.sessionId}`;
-		resumeSessionId = syncSharedSession(contextWithPrompt as Context["messages"], cwd, undefined, cliModel, sessionKey).sessionId;
+		resumeSessionId = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, sessionKey).sessionId;
 	}
 
 	const policy = askClaudeToolPolicy(mode);
-	const forward = { personality: false, ...options.forward, ...(mode === "none" ? { skills: false } : {}) };
-	const promptParts = extractOmpPromptParts(options.systemPrompt);
-	const append = composeAppend(promptParts, forward);
-	const instructions = forward.skills !== false && promptParts.skillsAndRules
-		? instructionReader(cwd, signal) : undefined;
-	const thinking = planThinking((model ?? {}) as any, { reasoning: options.thinking });
+	// OMP does not expose the calling session's instruction catalog to extensions.
+	// Do not resolve its instruction URLs via the process-global catalog.
+	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
+		personality: false, ...options.forward, skills: false,
+	});
+	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });
 	const claudeExecutable = providerSettings.pathToClaudeCodeExecutable;
 	const extraArgs: Record<string, string | null> = { "strict-mcp-config": null, model: cliModel };
 	if (thinking.display) extraArgs["thinking-display"] = thinking.display;
@@ -2608,8 +2799,7 @@ async function promptAndWait(
 			verbatimPrompts: true,
 			permissionMode: policy.permissionMode,
 			...(policy.permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
-			...(policy.allowedTools ? { allowedTools: [...policy.allowedTools, ...(instructions ? [INSTRUCTION_READ_TOOL] : [])] } : {}),
-			...(instructions ? { mcpServers: { [MCP_SERVER_NAME]: instructions } } : {}),
+			...(policy.allowedTools ? { allowedTools: policy.allowedTools } : {}),
 			...(policy.disallowedTools ? { disallowedTools: policy.disallowedTools } : {}),
 			includePartialMessages: true,
 			// Claude Code's own tools run here, so its git guidance stays on.
@@ -2657,11 +2847,13 @@ async function promptAndWait(
 					break;
 				case "stream_event": {
 					const event = (message as SDKMessage & { event: any }).event;
-					if (event?.type === "content_block_delta" && event.delta?.type === "text_delta") {
-						responseText += event.delta.text;
-						textDeltaCount++;
-					} else if (event?.type === "message_delta" && event.delta?.stop_reason) {
-						finalReason = mapStopReason(event.delta.stop_reason);
+					if (!message.parent_tool_use_id) {
+						if (event?.type === "content_block_delta" && event.delta?.type === "text_delta") {
+							responseText += event.delta.text;
+							textDeltaCount++;
+						} else if (event?.type === "message_delta" && event.delta?.stop_reason) {
+							finalReason = mapStopReason(event.delta.stop_reason);
+						}
 					}
 					if (event?.type === "content_block_start" && event.content_block?.type === "tool_use") {
 						toolCalls.set(event.content_block.id, { name: mapToolName(event.content_block.name), status: "running" });
@@ -2669,7 +2861,10 @@ async function promptAndWait(
 					break;
 				}
 				case "assistant": {
-					for (const block of message.message.content) {
+					if (!message.parent_tool_use_id && message.message?.stop_reason != null) {
+						finalReason = mapStopReason(message.message.stop_reason);
+					}
+					for (const block of message.message?.content ?? []) {
 						if (block.type === "text" && !message.parent_tool_use_id) assistantText += block.text;
 						else if (block.type === "tool_use") {
 							toolCalls.set(block.id, { name: mapToolName(block.name), status: "complete", rawInput: block.input });
@@ -2679,7 +2874,7 @@ async function promptAndWait(
 				}
 				case "rate_limit_event": {
 					const info = message.rate_limit_info;
-					limit = reportLimit(info) ?? limit;
+					limit = reportLimit(info, limit);
 					if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
 						close();
 						throw new Error(EXTRA_USAGE_STOP_MESSAGE);
@@ -2759,20 +2954,15 @@ export default async function (pi: ExtensionAPI) {
 	const bindingCwd = "cwd" in pi && typeof pi.cwd === "string" ? pi.cwd : undefined;
 	const config = loadConfig(bindingCwd);
 	debug(`load: ${CLIENT_APP} module=${moduleInstanceId}`);
-	providerSettings = config.provider ?? {};
-	longContextSettings = {
-		plan: providerSettings.plan ?? "pro",
-		longContextExtraUsage: providerSettings.longContextExtraUsage ?? false,
-		contextWindow: providerSettings.contextWindow ?? "auto",
-		forceTwoHundredK: providerSettings.forceTwoHundredK,
-	};
-	MODELS = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
+	const providerSettings: ProviderSettings = config.provider ?? {};
+	const longContext = longContextFor(providerSettings);
+	const models = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
 	// Display the actual cache lifetime Claude Code is told to use on either tier.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
-	const registeredModels = buildVariantModels(MODELS, longContextSettings)
+	const registeredModels = buildVariantModels(models, longContext)
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
-	const owner = new BridgeSession();
+	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
 	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
 		owner.epoch++;
 		discardWarmRecipe(owner);
@@ -2831,13 +3021,23 @@ export default async function (pi: ExtensionAPI) {
 	// through the isolated one-shot path.)
 	const markRebuild = (event: string) => {
 		discardWarmRecipe(owner);
-		for (const active of owner.activeQueryContexts) {
-			if (active.memory?.idle) active.retire?.();
+		const rotatedMirrors = new Set<string>();
+		for (const active of [...owner.activeQueryContexts]) {
+			if (active.mirrorSessionId) rotatedMirrors.add(active.mirrorSessionId);
+			if (active.memory?.idle || !active.currentPiStream) active.retire?.();
 		}
 		const { sessions, lastCalls, rewrittenSessions } = owner;
 		for (const [key, state] of sessions) {
 			debug(`${event}: marking needsRebuild on ${key} (${state.sessionId.slice(0, 8)})`);
-			sessions.set(key, { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, completed: false });
+			sessions.set(key, {
+				...state,
+				needsRebuild: true,
+				forceRotate: state.forceRotate || rotatedMirrors.has(state.sessionId),
+				cleanBytes: undefined,
+				cleanCursor: undefined,
+				toolRounds: undefined,
+				completed: false,
+			});
 		}
 		// The next request's cache miss follows from the rewrite; the ledger says so.
 		for (const key of lastCalls.keys()) rewrittenSessions.set(key, "OMP rewrote the history (compaction or /tree)");
@@ -2865,8 +3065,12 @@ export default async function (pi: ExtensionAPI) {
 				return;
 			}
 			const hours = Number(arg) > 0 ? Number(arg) : 24;
-			const summary = summarizeLedger(readLedger(LEDGER_PATH, Date.now() - hours * 3_600_000));
-			ctx.ui.setWidget("claude-bridge-usage", [...formatReport(summary, hours, LEDGER_PATH), "  (/claude-usage off to close)"]);
+			try {
+				const summary = summarizeLedger(readLedger(LEDGER_PATH, Date.now() - hours * 3_600_000));
+				ctx.ui.setWidget("claude-bridge-usage", [...formatReport(summary, hours, LEDGER_PATH), "  (/claude-usage off to close)"]);
+			} catch (error) {
+				ctx.ui.notify(`Claude bridge: could not read usage ledger (${errorMessage(error)})`, "warning");
+			}
 		},
 	});
 
@@ -2880,13 +3084,13 @@ export default async function (pi: ExtensionAPI) {
 		api: "claude-bridge",
 		rules: { "preserves-max-output-tokens": false, "stops-output-at-context-window": true },
 		models: registeredModels,
-		streamSimple: streamClaudeAgentSdk,
+		streamSimple: (model, context, options) => streamClaudeAgentSdk(owner, model, context, options),
 		// OMP's Usage panel. Read from disk on each fetch so every OMP process shows
 		// the latest figures Claude Code reported, whichever process ran the turn.
 		usage: {
 			id: PROVIDER_ID,
 			fetchUsage: async () => {
-				try { return buildUsageReport(PROVIDER_ID, loadUsageState(usageStatePath(process.env, owner.ctx?.cwd))); }
+				try { return buildUsageReport(PROVIDER_ID, await readUsageState(usageStatePath(process.env, owner.ctx?.cwd))); }
 				catch { return null; }
 			},
 		},
@@ -2895,12 +3099,10 @@ export default async function (pi: ExtensionAPI) {
 	// --- AskClaude tool ---
 
 	const askConf = config.askClaude;
-	const allowFull = askConf?.allowFullMode !== false;
+	const registeredAllowsFull = askConf?.allowFullMode !== false;
 	const defaultMode = askConf?.defaultMode ?? "read";
-	const defaultIsolated = askConf?.defaultIsolated ?? false;
-	owner.askClaudeToolName = askConf?.name ?? "AskClaude";
 
-	const modeValues = allowFull ? ["read", "full", "none"] as const : ["read", "none"] as const;
+	const modeValues = registeredAllowsFull ? ["read", "full", "none"] as const : ["read", "none"] as const;
 	type AskClaudeToolParams = {
 		prompt: string;
 		mode?: "full" | "read" | "none";
@@ -2927,10 +3129,11 @@ export default async function (pi: ExtensionAPI) {
 	};
 
 	let modeDesc = `"read" (default): questions about the codebase — review, analysis, explain. "none": general knowledge only (no file access).`;
-	if (allowFull) modeDesc += ` "full": allows writing and bash execution (careful: runs without feedback to OMP).`;
+	if (registeredAllowsFull) modeDesc += ` "full": allows writing and bash execution (careful: runs without feedback to OMP).`;
 	const defaultModel = askConf?.defaultModel ?? "opus";
 
 	if (bindingCwd && askConf?.enabled !== false) {
+		owner.askClaudeToolName = askConf?.name ?? "AskClaude";
 		const askClaudeParams = Type.Object({
 			prompt: Type.String({ description: "The question or task for Claude. By default Claude sees the full conversation history. Don't research up front, let Claude explore." }),
 			mode: Type.Optional(StringEnum(modeValues, { description: modeDesc })),
@@ -2941,10 +3144,10 @@ export default async function (pi: ExtensionAPI) {
 		pi.registerTool<typeof askClaudeParams>({
 			name: owner.askClaudeToolName,
 			label: askConf?.label ?? "Ask Claude",
-			description: askConf?.description ?? (allowFull ? DEFAULT_TOOL_DESCRIPTION_FULL : DEFAULT_TOOL_DESCRIPTION),
+			description: askConf?.description ?? (registeredAllowsFull ? DEFAULT_TOOL_DESCRIPTION_FULL : DEFAULT_TOOL_DESCRIPTION),
 			parameters: askClaudeParams,
 			// Without full mode it can only read, so OMP's approval tier can say so.
-			approval: allowFull ? "exec" : "read",
+			approval: registeredAllowsFull ? "exec" : "read",
 			renderCall(args, _options, theme) {
 				const params = readAskClaudeParams(args, false);
 				let text = theme.fg("mdLink", theme.bold("AskClaude "));
@@ -3010,10 +3213,26 @@ export default async function (pi: ExtensionAPI) {
 					};
 				}
 
+				// /move keeps the tool registered but changes the session cwd.
+				const cwd = ctx.cwd;
+				const liveAskConf = loadConfig(cwd).askClaude;
+				if (liveAskConf?.enabled === false) {
+					return {
+						content: [{ type: "text" as const, text: "AskClaude is disabled in the current workspace." }],
+						details: { error: true },
+						isError: true,
+					};
+				}
+
 				const askParams = readAskClaudeParams(params, true);
 				let mode: AskClaudeMode;
 				try {
-					mode = resolveAskClaudeMode(askParams.mode, askConf);
+					const allowFullMode = registeredAllowsFull && liveAskConf?.allowFullMode !== false;
+					const liveDefaultMode = liveAskConf?.defaultMode;
+					mode = resolveAskClaudeMode(askParams.mode, {
+						defaultMode: !allowFullMode && liveDefaultMode === "full" ? "read" : liveDefaultMode,
+						allowFullMode,
+					});
 				} catch (error) {
 					return {
 						content: [{ type: "text" as const, text: errorMessage(error) }],
@@ -3021,11 +3240,12 @@ export default async function (pi: ExtensionAPI) {
 						isError: true,
 					};
 				}
-				const isolated = askParams.isolated ?? defaultIsolated;
-				const branch = isolated ? undefined : buildSessionContext(ctx.sessionManager.getBranch()).messages;
+				const isolated = askParams.isolated ?? liveAskConf?.defaultIsolated ?? false;
+				const branch = isolated ? undefined
+					: filterProviderReplayMessages(convertToLlm(buildSessionContext(ctx.sessionManager.getBranch()).messages));
 				const history = branch && cfgImagesBlockImages.get(privacy)
-					? replaceLlmImagesWithText(branch as Context["messages"], "Image reading is disabled.")
-					: branch as Context["messages"] | undefined;
+					? replaceLlmImagesWithText(branch, "Image reading is disabled.")
+					: branch;
 				const toolCalls = new Map<string, ToolCallState>();
 				const start = Date.now();
 
@@ -3041,10 +3261,10 @@ export default async function (pi: ExtensionAPI) {
 
 				try {
 					const responseText = await bridgeScope.run(owner, () => promptAndWait(askParams.prompt, mode, toolCalls, signal, {
-						cwd: ctx.cwd,
+						cwd,
 						systemPrompt: ctx.getSystemPrompt(),
-						forward: askConf?.forward,
-						model: askParams.model ?? defaultModel,
+						forward: liveAskConf?.forward,
+						model: askParams.model ?? liveAskConf?.defaultModel,
 						thinking: askParams.thinking,
 						isolated,
 						persistent: Boolean(ctx.sessionManager.getSessionFile()),

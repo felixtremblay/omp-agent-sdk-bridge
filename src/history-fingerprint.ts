@@ -1,36 +1,26 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
-import { PROVIDER_ID } from "./convert.js";
+import { isProtectedThinking, protectedThinkingModel, thinkingRewriteAt } from "./convert.js";
 
 type Message = Context["messages"][number];
+type ContentBlock = Exclude<Message["content"], string>[number];
 
-/** Hash outbound content and tool pairing, ignoring OMP's display metadata. */
-export function messageFingerprint(message: Message): string {
-	const content = outboundContent(message);
-	const fields = message.role === "toolResult"
-		? [message.role, content, message.toolCallId, message.isError]
-		: [message.role, content];
-	return createHash("sha256").update(JSON.stringify(fields, canonicalObjectKeys)).digest("base64url");
-}
-
-function outboundContent(message: Message): unknown {
-	const { content } = message;
-	if (!Array.isArray(content)) return content;
-	const signedThinking = message.role === "assistant" &&
-		(message.provider === PROVIDER_ID || message.api === "anthropic");
-	const blocks = [];
-	for (const block of content) {
-		if (block.type === "text") {
-			blocks.push([block.type, block.text]);
-		} else if (block.type === "image" && message.role !== "assistant") {
-			blocks.push([block.type, block.mimeType, block.data]);
-		} else if (block.type === "thinking" && signedThinking && block.thinkingSignature) {
-			blocks.push([block.type, block.thinking ?? "", block.thinkingSignature]);
-		} else if (block.type === "toolCall") {
-			blocks.push([block.type, block.id, block.name, block.arguments ?? {}]);
-		}
+/** Keep only fields that change what the bridge sends to Claude, ignoring OMP UI/timing annotations. */
+function outboundBlock(block: ContentBlock): unknown {
+	switch (block.type) {
+		case "text":
+			return { type: "text", text: block.text };
+		case "thinking":
+			return { type: "thinking", thinking: block.thinking ?? "", thinkingSignature: block.thinkingSignature || "" };
+		case "redactedThinking":
+			return { type: "redactedThinking", data: block.data };
+		case "toolCall":
+			return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
+		case "image":
+			return { type: "image", data: block.data, mimeType: block.mimeType };
+		default:
+			return block;
 	}
-	return blocks;
 }
 
 // Tool inputs are JSON objects: key order does not change the call, but array order does.
@@ -41,6 +31,23 @@ function canonicalObjectKeys(_key: string, value: unknown): unknown {
 	const ordered: Record<string, unknown> = Object.create(null);
 	for (const key of keys.sort()) ordered[key] = (value as Record<string, unknown>)[key];
 	return ordered;
+}
+
+/** Hash outbound content, tool pairing, and metadata that affects replay. */
+export function messageFingerprint(message: Message): string {
+	const hash = createHash("sha256");
+	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
+	// intent/index, thinking duration stamped separately by stream wrappers).
+	// Hash only the fields that affect the next Claude request.
+	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
+	hash.update(JSON.stringify([message.role, content], canonicalObjectKeys));
+	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));
+	const rewriteAt = thinkingRewriteAt(message);
+	if (rewriteAt !== undefined) hash.update(JSON.stringify(["thinking-rewrite", rewriteAt]));
+	if (message.role === "assistant" && message.content.some(isProtectedThinking)) {
+		hash.update(JSON.stringify([protectedThinkingModel(message), message.timestamp]));
+	}
+	return hash.digest("base64url");
 }
 
 export function historyMatches(previous: readonly string[], current: readonly string[], length: number): boolean {

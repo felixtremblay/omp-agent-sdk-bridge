@@ -56,6 +56,16 @@ test("the 5-minute and 1-hour cache-write split is passed on for OMP to price", 
 	assert.deepEqual(target.cttl, { ephemeral5m: 200, ephemeral1h: 800 });
 	applyClaudeUsage(target, { cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 } }, opus, price);
 	assert.equal(target.cttl, undefined, "an explicit zero split clears the earlier one");
+	applyClaudeUsage(target, {
+		cache_creation_input_tokens: 1000,
+		cache_creation: { ephemeral_1h_input_tokens: 1000 },
+	}, opus, price);
+	// message_delta omits cache_creation while cacheWrite stays unchanged -> preserve cttl.
+	applyClaudeUsage(target, { output_tokens: 50 }, opus, price);
+	assert.deepEqual(target.cttl, { ephemeral1h: 1000 });
+	// Next snapshot drops cacheWrite to 0 without cache_creation -> clear stale cttl.
+	applyClaudeUsage(target, { cache_creation_input_tokens: 0 }, opus, price);
+	assert.equal(target.cttl, undefined);
 });
 
 test("reasoning tokens are reported when Claude Code gives them", () => {
