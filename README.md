@@ -215,7 +215,7 @@ Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in i
 ## Development
 
 ```bash
-npm install
+bun install
 npm run typecheck
 npm test                 # unit tests (node)
 npm run test:contract    # real OMP contracts + offline SDK-boundary/config regressions (needs bun)

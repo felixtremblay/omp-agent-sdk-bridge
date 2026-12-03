@@ -8,8 +8,10 @@ sizes are welcome — bug reports, docs fixes, and features alike.
 ```bash
 git clone https://github.com/poog26/omp-agent-sdk-bridge.git
 cd omp-agent-sdk-bridge
-npm install
+bun install
 ```
+
+`bun.lock` must record no registry host, so each machine installs from its own configured registry. On a machine whose `.npmrc` points at a private mirror, regenerate it against the public registry (for example `HOME=$(mktemp -d) bun install --lockfile-only`); a unit test rejects a lockfile that contains a registry URL.
 
 Requirements:
 - Node.js >= 20
@@ -64,8 +66,7 @@ To cut a release:
 
 1. Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` and start a new empty
    `## [Unreleased]` above it.
-2. Bump the version: `npm version X.Y.Z --no-git-tag-version` (updates `package.json`
-   and `package-lock.json`), and update the supported row in [SECURITY.md](SECURITY.md)
+2. Bump the version: `npm version X.Y.Z --no-git-tag-version` (updates `package.json`), and update the supported row in [SECURITY.md](SECURITY.md)
    on a minor bump.
 3. Commit, and wait for CI to pass.
 4. Tag and publish: `git tag -a vX.Y.Z -m "omp-agent-sdk-bridge X.Y.Z"`, push the tag,

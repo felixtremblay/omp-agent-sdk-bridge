@@ -317,3 +317,15 @@ test("history fingerprint detects result payload and pairing changes, not displa
 		{ content: [image, text] },
 	]) assert.notEqual(original, messageFingerprint({ ...result, ...change }));
 });
+
+// --- lockfile ---
+
+// OMP installs plugin dependencies with bun from the shipped lockfile. A registry host
+// recorded there overrides the installing machine's own registry (.npmrc), which breaks
+// installs behind a proxy or private mirror. Default-registry entries must stay "".
+test("bun.lock pins versions but no registry host", async () => {
+	const { readFileSync } = await import("node:fs");
+	const lock = readFileSync(new URL("../bun.lock", import.meta.url), "utf8");
+	assert.deepEqual(lock.match(/https?:\/\/[^"\s]+/g) ?? [], []);
+	assert.match(lock, /"@anthropic-ai\/claude-agent-sdk": \["@anthropic-ai\/claude-agent-sdk@[^"]+", ""/);
+});
