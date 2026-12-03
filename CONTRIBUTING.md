@@ -73,6 +73,14 @@ To cut a release:
    then `gh release create vX.Y.Z --verify-tag` with that version's CHANGELOG section
    as the notes.
 
+### Fork releases
+
+A fork that carries commits on top of upstream tags its releases `vX.Y.Z-ft.N`, where
+`X.Y.Z` is the upstream release the fork is based on. Bump `N` for each fork-only
+release (`npm version X.Y.Z-ft.N --no-git-tag-version`; the changelog heading is
+`## [X.Y.Z-ft.N]`, placed above upstream's `## [X.Y.Z]`). After merging a new upstream
+release, reset to `-ft.1`.
+
 ## Reporting bugs
 
 Open an issue using the bug template. A `~/.omp/agent/claude-bridge.log` excerpt
