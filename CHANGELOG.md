@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-16
+
+### Fixed
+- Report thinking progress and retries to OMP instead of showing a pending request while Claude is already responding.
+- Restore bounded idle refreshes for saved interactive sessions when OMP's catalog has no refresh method.
+- Deliver consecutive user messages, developer notes and images together, including after a thinking-only reply. Avoid forking from a discarded reply.
+- Apply effort changes on the running SDK query without rebuilding history or losing unsaved tool rounds.
+- Count reported thinking as part of output, clear superseded usage windows and label the weekly limit that includes Extra Usage.
+- Allow AskClaude when Hide Secrets is explicitly off on current OMP versions. Keep automatic and unknown policies blocked.
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

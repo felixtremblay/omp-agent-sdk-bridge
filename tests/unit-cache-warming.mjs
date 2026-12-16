@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { subscriptionWarmingAction } from "../src/cache-warming.ts";
+import { idleWarmWorthwhile, subscriptionWarmingAction } from "../src/cache-warming.ts";
 
 // A real 89K-token conversation lost its cache over an idle gap: expected
 // savings of about $0.046 were just under OMP's floor.
@@ -9,6 +9,16 @@ const idle = { warmCost: 0.0178, missCost: 0.4267, continuationProbability: 0.15
 
 test("on a Claude plan, a refresh worth more than it costs is sent despite OMP's dollar floor", () => {
 	assert.equal(subscriptionWarmingAction(idle, true), "warm");
+});
+
+test("idle refreshes compare the full measured cost with the expected rewrite saving", () => {
+	const missCost = 0.46;
+	assert.equal(idleWarmWorthwhile(0.04, missCost, true), true);
+	assert.equal(idleWarmWorthwhile(0.04, missCost, false), false);
+	assert.equal(idleWarmWorthwhile(0.12, missCost, true), false);
+	assert.equal(idleWarmWorthwhile(0.12, missCost, false), false);
+	assert.equal(idleWarmWorthwhile(0.04, 0, true), false);
+	assert.equal(idleWarmWorthwhile(0.04, 1.5, false), true);
 });
 
 test("on an API key, OMP's own decision stands", () => {

@@ -3,10 +3,12 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
-import type { AssistantMessage, AssistantMessageEventStream, Context, Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
-import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKMessage, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { ContentBlockParam } from "@anthropic-ai/sdk/resources";
+import type { Fingerprint } from "./usage-ledger.js";
 import type { ThinkingPlan } from "./effort.js";
 
 export interface PendingToolCall {
@@ -14,9 +16,18 @@ export interface PendingToolCall {
 	resolve: (result: McpResult) => void;
 }
 
+// OMP 19.3 has the frame observer but not the provider retry observer.
+interface RequestObservers {
+	onSseEvent?: SimpleStreamOptions["onSseEvent"];
+	onProviderRetry?: (retry: {
+		at: number; attempt: number; maxAttempts: number; delayMs: number; status?: number; reason: string;
+	}, model: Model) => void;
+}
+
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
-	activeQuery: unknown | null = null;
+	activeQuery: Query | null = null;
+	fingerprint?: Fingerprint;
 	sessionKey?: string;
 	modelPlan?: { cliModel: string; thinking: ThinkingPlan; cwd?: string; systemKey?: string; toolsKey?: string };
 	/** Rebind the active AbortSignal for the current turn of this query (persistent or in-memory). */
@@ -33,9 +44,11 @@ export class QueryContext {
 	retire: (() => void) | undefined;
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
-	/** Claude Code's transcript UUID for the newest top-level assistant message. */
+	/** Only visible assistant records survive as fork targets when Claude Code loads the mirror. */
 	lastAssistantUuid?: string;
 	currentPiStream: AssistantMessageEventStream | null = null;
+	private onFrame?: RequestObservers["onSseEvent"];
+	private onRetry?: RequestObservers["onProviderRetry"];
 	history: readonly string[] = [];
 	toolAssistant?: string;
 	lastRequestMessage?: Context["messages"][number];
@@ -50,7 +63,7 @@ export class QueryContext {
 	/** Tool requests that must end locally and never wait for OMP results. */
 	terminalToolTurn = false;
 	nextHandlerIdx = 0;
-	deferredUserMessages: string[] = [];
+	deferredUserMessages: ContentBlockParam[][] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
 	resultError: string | undefined = undefined;
 	/** Set when a request was billed to Extra Usage and the bridge stopped the query. */
@@ -76,6 +89,31 @@ export class QueryContext {
 	replacementPrefix?: string;
 	turnSawToolCall = false;
 
+	// Each tool result starts a new OMP request inside the same SDK query.
+	bindObservers({ onSseEvent, onProviderRetry }: RequestObservers = {}): void {
+		this.onFrame = onSseEvent;
+		this.onRetry = onProviderRetry;
+	}
+
+	reportProgress(message: SDKMessage, model: Model): void {
+		if (!this.currentPiStream) return;
+		try {
+			if (message.type === "stream_event") {
+				this.onFrame?.({ event: message.event.type, data: JSON.stringify(message.event), raw: [] }, model);
+			} else if (message.type === "system" && message.subtype === "thinking_tokens") {
+				// Hidden thinking estimates are progress, not output or billable usage.
+				this.onFrame?.({ event: message.subtype, data: JSON.stringify({
+					estimated_tokens: message.estimated_tokens, estimated_tokens_delta: message.estimated_tokens_delta,
+				}), raw: [] }, model);
+			} else if (message.type === "system" && message.subtype === "api_retry") {
+				this.onRetry?.({
+					at: Date.now(), attempt: message.attempt, maxAttempts: message.max_retries + 1,
+					delayMs: message.retry_delay_ms, status: message.error_status ?? undefined, reason: message.error,
+				}, model);
+			}
+		} catch { /* Diagnostic observers cannot interrupt a reply. */ }
+	}
+
 	get turnBlocks(): Array<any> {
 		if (!this.turnOutput) throw new Error("turnBlocks accessed before resetTurnState");
 		return this.turnOutput.content;
@@ -90,6 +128,7 @@ export class QueryContext {
 			stopReason: "stop", timestamp: Date.now(),
 		};
 		this.turnStarted = false;
+		this.lastAssistantUuid = undefined;
 		this.responseStart = 0;
 		this.streamResponseId = undefined;
 		this.streamedResponse = false;

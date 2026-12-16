@@ -15,3 +15,10 @@ export function subscriptionWarmingAction(event: WarmingDecision, onSubscription
 	if (missCost <= 0 || warmCost <= 0) return undefined;
 	return continuationProbability * missCost > warmCost ? "warm" : undefined;
 }
+
+/** OMP's idle policy estimates a 15% chance of continuation. */
+export function idleWarmWorthwhile(warmCost: number, missCost: number, subscription: boolean): boolean {
+	const continuationProbability = 0.15;
+	if (subscription) return subscriptionWarmingAction({ action: "stop", warmCost, missCost, continuationProbability }, true) === "warm";
+	return continuationProbability * missCost - warmCost >= 0.05;
+}

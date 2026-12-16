@@ -48,6 +48,37 @@ test("a window whose reset time has passed shows as fresh, without a stale reset
 	assert.equal(limit.window.resetsAt, undefined);
 });
 
+test("a later report prunes expired windows, including in an older saved snapshot", () => {
+	const state = emptyUsageState();
+	const old = NOW - 3 * 3_600_000;
+	recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.7, resetsAt: inHours(-1) }, old);
+	const stale = state.windows.seven_day;
+	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.2, resetsAt: inHours(2) }, NOW);
+	assert.equal(state.windows.seven_day, undefined);
+	state.windows.seven_day = stale;
+	assert.deepEqual(buildUsageReport("claude-bridge", state, NOW).limits.map(l => l.label), ["5 hours"]);
+});
+
+test("weekly limits stay distinct; an active peer hides only the reset window for its own tier", () => {
+	const state = emptyUsageState();
+	recordRateLimit(state, { unifiedWindows: {
+		seven_day: { utilization: 0.3, resetsAt: inHours(1) },
+		seven_day_overage_included: { utilization: 0.4, resetsAt: inHours(2) },
+		seven_day_opus: { utilization: 0.2, resetsAt: inHours(1) },
+	} }, NOW);
+	const rows = now => buildUsageReport("claude-bridge", state, now).limits.map(l => [l.label, l.amount.usedFraction]);
+	assert.deepEqual(rows(NOW), [["7 days", 0.3], ["7 days (incl. Extra Usage)", 0.4], ["7 days (Opus)", 0.2]]);
+	assert.deepEqual(rows(inHours(1) * 1000), [["7 days (incl. Extra Usage)", 0.4], ["7 days (Opus)", 0]]);
+});
+
+test("a delayed event cannot prune a newer window, including across clock skew", () => {
+	const state = emptyUsageState();
+	recordRateLimit(state, { rateLimitType: "five_hour", utilization: 0.3, resetsAt: inHours(-1) }, NOW + 1);
+	recordRateLimit(state, { rateLimitType: "seven_day", utilization: 0.5, resetsAt: inHours(3) }, NOW);
+	assert.equal(state.windows.five_hour.utilization, 0.3);
+	assert.deepEqual(buildUsageReport("claude-bridge", state, NOW).limits.map(l => l.label), ["5 hours", "7 days"]);
+});
+
 test("the per-window breakdown fills windows when the documented fields carry no percentage", () => {
 	// Shape of a real low-usage event: status "allowed", no top-level utilization.
 	const state = emptyUsageState();

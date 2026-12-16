@@ -14,7 +14,7 @@ const { __test } = await import("../src/index.ts");
 const { sessionPath } = await import("../src/session-extend.ts");
 const mirror = (text) => __test.syncSharedSession([
 	{ role: "user", content: text, timestamp: 1 },
-	{ role: "user", content: "next", timestamp: 2 },
+	{ role: "assistant", content: [{ type: "text", text: "answer" }], timestamp: 2 },
 ], cwd, undefined, "claude-haiku-5-5", "shared-provider-session-key").sessionId;
 if (process.argv[2] === "writer") {
 	const id = mirror("first writer's history");

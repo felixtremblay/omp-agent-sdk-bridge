@@ -29,7 +29,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 		const input = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]();
 		const batch = typeof messages === "function" ? messages(closed.promise, input) : messages;
 		const profile = accountInfo;
-		const call = { options, closed: false, delivered: [], input: prompt };
+		const call = { options, closed: false, delivered: [], input: prompt, settings: [] };
 		const pull = async () => {
 			if (input) call.input = (await input.next()).value?.message.content;
 		};
@@ -45,6 +45,10 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 				}
 			},
 			accountInfo: async () => profile,
+			applyFlagSettings: async (settings) => {
+				if (call.rejectSettings) throw new Error("SDK rejected the effort change");
+				call.settings.push(settings);
+			},
 			interrupt: async () => {},
 			close() { call.closed = true; closed.resolve(); },
 		};
@@ -52,6 +56,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 }));
 const { default: extension, __test } = await import("../src/index.ts");
 const { AuthStorage, streamSimple } = await import("@oh-my-pi/pi-ai");
+const { AXES } = await import("@oh-my-pi/pi-catalog/compat/axes");
 const { ModelRegistry } = await import("@oh-my-pi/pi-coding-agent/config/model-registry");
 const { bindPreparedExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
 const auth = await AuthStorage.create(join(agentDir, "bridge", "agent.db"));
@@ -81,6 +86,7 @@ const context = {
 	tools: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
 	messages: [{ role: "user", content: "test", timestamp: 1 }],
 };
+const priorAnswer = { role: "assistant", content: [{ type: "text", text: "prior answer" }], stopReason: "stop", timestamp: 2 };
 const summaryContext = { ...context, tools: [], systemPrompt: ["Summarize the input."] };
 async function run(batch, ctx = context, options = {}, provider = registered) {
 	messages = batch;
@@ -163,6 +169,86 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	}
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+const hiddenThinking = { type: "system", subtype: "thinking_tokens", estimated_tokens: 55, estimated_tokens_delta: 2 };
+{
+	const frame = event => ({ type: "stream_event", event });
+	const frames = [], retries = [];
+	const first = frame({ type: "message_start", message: { id: "thinking", usage: { input_tokens: 8, output_tokens: 0 } } });
+	const retry = { type: "system", subtype: "api_retry", attempt: 1, max_retries: 2, retry_delay_ms: 500, error_status: 529, error: "overloaded" };
+	const result = await run([
+		retry, { ...first, parent_tool_use_id: "nested" }, first, hiddenThinking,
+		frame({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+		frame({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "in progress" } }),
+		frame({ type: "content_block_stop", index: 0 }),
+		frame({ type: "message_delta", delta: { stop_reason: "end_turn" },
+			usage: { output_tokens: 60, output_tokens_details: { thinking_tokens: 58 } } }),
+		frame({ type: "message_stop" }), success(""),
+	], context, { sessionId: "thinking-progress",
+		onSseEvent: (e, m) => frames.push([e.event, m.id, JSON.parse(e.data)]),
+		onProviderRetry: (r, m) => retries.push([r, m.id]),
+	});
+	assert.equal(result.stopReason, "stop", result.errorMessage);
+	assert.deepEqual(frames.map(([type]) => type), ["message_start", "thinking_tokens", "content_block_start",
+		"content_block_delta", "content_block_stop", "message_delta", "message_stop"]);
+	assert.equal(frames[0][1], model.id);
+	assert.equal(frames[1][2].estimated_tokens, 55);
+	assert.equal(frames[3][2].delta.thinking, "in progress");
+	assert.deepEqual(result.content.map(block => block.type), ["thinking"]);
+	assert.deepEqual([result.usage.reasoning, result.usage.output, result.usage.totalTokens], [58, 60, 68]);
+	const { at, ...reported } = retries[0][0];
+	assert.ok(at > 0);
+	assert.deepEqual([reported, retries[0][1]], [{ attempt: 1, maxAttempts: 3, status: 529, delayMs: 500, reason: "overloaded" }, model.id]);
+	const broken = () => { throw new Error("observer failed"); };
+	const answer = await run([hiddenThinking, retry, success("answer")], context, { onSseEvent: broken, onProviderRetry: broken });
+	assert.equal(answer.content[0].text, "answer");
+	assert.equal(answer.usage.reasoning, undefined, "hidden estimates never count as usage");
+}
+console.log("ok   thinking and retry progress reach the active OMP request without adding text or usage");
+{
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const first = { role: "user", content: "first question", timestamp: 1 };
+	const note = { role: "developer", content: [{ type: "text", text: "developer note" }], timestamp: 3 };
+	const image = { type: "image", mimeType: "image/png", data: btoa("picture") };
+	const follow = { role: "user", content: [image, { type: "text", text: "follow-up" }], timestamp: 5 };
+	const expected = [{ type: "text", text: "test" }, ...note.content,
+		{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } }, follow.content[1]];
+	const history = [first, priorAnswer, ...context.messages, note];
+	const runHistory = (messages, key, batch = [success("answer")], extra = {}) =>
+		run(batch, { ...context, messages }, { cwd: agentDir, sessionId: key, ...extra });
+	await runHistory([...history, follow], "mixed-tail");
+	assert.deepEqual(queries.at(-1).input, expected);
+	const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8");
+	assert.match(mirror, /prior answer/);
+	assert.doesNotMatch(mirror, /developer note|follow-up|picture/);
+	const id = "invisible";
+	const uuid = "00000000-0000-4000-8000-00000000f1a2";
+	const thinking = await runHistory(history, id, [
+		{ type: "assistant", uuid, message: { content: [{ type: "thinking", thinking: "thought", signature: "sig" }] } },
+		success(""),
+	]);
+	const original = queries.at(-1).options.resume;
+	appendFileSync(sessionPath(original, agentDir), JSON.stringify({ type: "assistant", uuid, sessionId: original }) + "\n");
+	for (const key of ["copy", "cold", id]) {
+		await runHistory([...history, thinking, follow], key, undefined, key === "copy" ? { promptCacheKey: id } : {});
+		const call = queries.at(-1);
+		assert.equal(call.options.resumeSessionAt, undefined, "a thinking-only UUID cannot anchor a fork");
+		assert.deepEqual(call.input, expected, key);
+		const rebuilt = readFileSync(sessionPath(call.options.resume, agentDir), "utf8");
+		assert.match(rebuilt, /prior answer/);
+		assert.ok(!rebuilt.includes(uuid), "a rebuilt mirror must not retain the discarded reply");
+		assert.doesNotMatch(rebuilt, /developer note|thought|incompatible content/);
+	}
+	for (const block of [{ type: "redactedThinking", data: "opaque" }, { type: "text", text: "  " }]) {
+		const invisible = { ...priorAnswer, content: [block] };
+		await runHistory([...context.messages, invisible, note, follow], `empty-${block.type}`);
+		assert.equal(queries.at(-1).options.resume, undefined);
+		assert.deepEqual(queries.at(-1).input, expected);
+	}
+	const aborted = { ...thinking, stopReason: "aborted" };
+	await runHistory([...history, aborted, follow], "aborted-thinking");
+	assert.deepEqual(queries.at(-1).input, expected.slice(2), "aborted questions aren't sent again as new prompts");
+}
+console.log("ok   consecutive prompts and images arrive exactly once across thinking-only resumes and forks");
 {
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const question = context.messages[0];
@@ -323,7 +409,7 @@ console.log("ok   routine debug logs omit prompts, tool content, and CLI stderr"
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const options = { sessionId: "checkpoint-recovery", cwd: agentDir };
 	const prior = { role: "user", content: "first question", timestamp: 1 };
-	const history = { ...context, messages: [prior, ...context.messages] };
+	const history = { ...context, messages: [prior, priorAnswer, ...context.messages] };
 	const initial = await run([success("initial")], history, options);
 	const cleanId = queries.at(-1).options.resume;
 	const cleanPath = sessionPath(cleanId, agentDir);
@@ -506,7 +592,7 @@ console.log("ok   truncated or malformed tool input never reaches OMP as a runna
 	const { readdirSync } = await import("node:fs");
 	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
 	const files = readdirSync(projects, { recursive: true }).sort();
-	const withHistory = { ...context, messages: [{ role: "user", content: "prior", timestamp: 0 }, ...context.messages] };
+	const withHistory = { ...context, messages: [{ role: "user", content: "prior", timestamp: 0 }, priorAnswer, ...context.messages] };
 	const before = queries.length;
 	for (const ctx of [withHistory, summaryContext]) {
 		const result = await run([success("not sent")], ctx, { signal: AbortSignal.abort() });
@@ -613,6 +699,10 @@ console.log("ok   one-off side requests and /btw reject tool attempts without pa
 	};
 	const use = (name, id) => ({ type: "tool_use", id, name: `mcp__custom-tools__${name}`, input: {} });
 	const request = (...blocks) => ({ type: "assistant", message: { content: blocks } });
+	await run([success("Done.")], { ...captureContext, messages: [capture, { role: "developer", content: [reminder] }] },
+		{ sessionId: "capture-with-note" });
+	assert.deepEqual(queries.at(-1).options.allowedTools, ["mcp__custom-tools__learn", "mcp__custom-tools__manage_skill"]);
+	assert.equal(queries.at(-1).input.at(-1).text, reminder.text);
 	const captureOptions = (sessionId) => ({ sessionId, cwd: agentDir });
 	const expectDenied = async (batch, ctx, options) => {
 		messages = [...batch, success("This retry must not be consumed.")];
@@ -760,7 +850,7 @@ console.log("ok   fresh queries recover from previous limit, upstream and Extra 
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const options = { sessionId: "compact-during-tool", cwd: agentDir };
 	const ancient = { role: "user", content: "OLD HISTORY TO DISCARD", timestamp: 1 };
-	const start = { ...context, messages: [ancient, { role: "user", content: "START TOOL CALL", timestamp: 2 }] };
+	const start = { ...context, messages: [ancient, priorAnswer, { role: "user", content: "START TOOL CALL", timestamp: 2 }] };
 	messages = async function* (closed) {
 		yield { type: "assistant", message: { content: [
 			{ type: "tool_use", id: "toolu_first", name: "mcp__custom-tools__read", input: {} },
@@ -801,14 +891,14 @@ console.log("ok   in-turn compaction replaces the live SDK query and retains eve
 	const old = { role: "user", content: "old fixture", timestamp: 1 };
 	const redacted = { ...old, content: "new fixture" };
 	const prompt = { role: "user", content: "continue this conversation", timestamp: 2 };
-	const original = { ...context, messages: [old, prompt] };
+	const original = { ...context, messages: [old, priorAnswer, prompt] };
 	for (const [suffix, next] of [
 		["reuse", []],
-		["extend", [{ role: "user", content: "intervening message", timestamp: 3 }]],
+		["extend", [{ role: "user", content: "intervening message", timestamp: 3 }, priorAnswer]],
 	]) {
 		const options = { sessionId: `redacted-fresh-turn-${suffix}`, cwd: agentDir };
 		const answer = await run([success("initial")], original, options);
-		const followup = { ...context, messages: [redacted, prompt, answer, ...next, { ...prompt, timestamp: 4 }] };
+		const followup = { ...context, messages: [redacted, priorAnswer, prompt, answer, ...next, { ...prompt, timestamp: 4 }] };
 		assert.equal((await run([success("continued")], followup, options)).stopReason, "stop");
 		const mirror = readFileSync(sessionPath(queries.at(-1).options.resume, options.cwd), "utf8");
 		assert.match(mirror, /new fixture/);
@@ -828,7 +918,7 @@ console.log("ok   in-turn compaction replaces the live SDK query and retains eve
 		const toolAssistant = rewrite === "history" ? call : { ...call, content: call.content.map((block) =>
 			block.type === "toolCall" ? { ...block, arguments: { intent: "new tool input" } } : block
 		) };
-		const filtered = { ...context, messages: [previous, prompt, toolAssistant, toolResult("toolu_redacted", "approved output")] };
+		const filtered = { ...context, messages: [previous, priorAnswer, prompt, toolAssistant, toolResult("toolu_redacted", "approved output")] };
 		messages = [success("continued")];
 		const continued = registered.streamSimple(model, filtered, options);
 		assert.equal(parked.closed, true, "no tool result can release the old query");
@@ -904,25 +994,26 @@ await startBinding(parent, askContext);
 			yield toolRequest(id);
 			await withToolClient(mcpServers["custom-tools"], (client) =>
 				client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) }));
-			yield success("continued on old settings");
+			yield hiddenThinking;
+			yield success("continued on same query");
 		};
 		const call = await registered.streamSimple(opus, context, { ...options, reasoning: "low" }).result();
 		assert.equal(call.stopReason, "toolUse");
 		return { ...context, messages: [...context.messages, call, toolResult(id, resultMarker)] };
 	};
-	for (const change of ["model", "effort"]) {
+	for (const change of ["model", "off"]) {
 		const options = { cwd: agentDir, sessionId: `parked-settings-${change}` };
 		const continuation = await park(options, `toolu_${change}`);
 		const parked = queries.at(-1);
 		messages = [success("continued on new settings")];
 		const selected = change === "model" ? model : opus;
-		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: change === "model" ? "low" : "high" });
+		const stream = registered.streamSimple(selected, continuation, { ...options, reasoning: change === "model" ? "low" : "off" });
 		const answer = await stream.result();
 		assert.equal(answer.content[0]?.text, "continued on new settings", answer.errorMessage);
 		assert.ok(parked.closed);
 		const next = queries.at(-1).options;
 		if (change === "model") assert.match(next.extraArgs.model, /^claude-haiku-5-5(?:\[1m\])?$/);
-		else assert.equal(next.effort, "high");
+		else assert.deepEqual(next.thinking, { type: "disabled" });
 		assert.ok(next.resume);
 		const mirror = readFileSync(sessionPath(next.resume, options.cwd), "utf8");
 		assert.equal(mirror.split(resultMarker).length, 2);
@@ -933,19 +1024,33 @@ await startBinding(parent, askContext);
 	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
 	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
 	try {
-		const continuation = await park(options, "toolu_unsaved_effort");
-		const parked = queries.at(-1);
-		const count = queries.length;
-		const answer = await registered.streamSimple(opus, continuation, { ...options, reasoning: "high" }).result();
-		assert.match(answer.errorMessage, /persistence is off/);
-		assert.ok(parked.closed);
-		assert.equal(queries.length, count);
+		for (const opts of [options, { cwd: agentDir, sessionId: "saved-effort" }]) {
+			const old = [], current = [];
+			const continuation = await park({ ...opts, onSseEvent: e => old.push(e.event) }, "toolu_effort");
+			const parked = queries.at(-1);
+			const answer = await registered.streamSimple(opus, continuation, {
+				...opts, reasoning: "high", onSseEvent: e => current.push(e.event),
+			}).result();
+			assert.equal(answer.content[0]?.text, "continued on same query", answer.errorMessage);
+			assert.equal(queries.at(-1), parked);
+			assert.deepEqual(parked.settings, [{ effortLevel: "high" }]);
+			assert.deepEqual(old, []);
+			assert.deepEqual(current, ["thinking_tokens"]);
+		}
 		assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles);
+		const opts = { cwd: agentDir, sessionId: "failed-effort" };
+		const continuation = await park(opts, "toolu_failed_effort");
+		const parked = queries.at(-1);
+		parked.rejectSettings = true;
+		const error = await registered.streamSimple(opus, continuation, { ...opts, reasoning: "high" }).result();
+		assert.match(error.errorMessage, /SDK rejected the effort change/);
+		assert.equal(parked.closed, true);
+		assert.equal(queries.at(-1), parked);
 	} finally {
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   changing effective SDK model or effort replaces a parked tool round without rerunning tools");
+console.log("ok   live effort updates keep saved and unsaved queries; model or mode changes replay completed results");
 {
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const configPath = join(cwd, "claude-bridge.json");
@@ -993,7 +1098,7 @@ console.log("ok   first provider hooks report the requested model without borrow
 	const binding = await bindPreparedExtensions([replacement, ...prepared], cwd);
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-provider-replacement")));
 	try {
-		let history = { ...context, messages: [{ role: "user", content: "persisted fixture", timestamp: 1 }, ...context.messages] };
+		let history = { ...context, messages: [{ role: "user", content: "persisted fixture", timestamp: 1 }, priorAnswer, ...context.messages] };
 		const before = queries.length;
 		let dispatches = 0;
 		const request = { ...options, sessionId: "overridden-provider-key",
@@ -1570,6 +1675,12 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 	assert.ok(Number(seen[1]?.split("@")[1]) - before >= 140, `result released after the hold: ${JSON.stringify(seen)}`);
 	assert.ok(qc.heldMs > 0, "the hold is recorded for the next request's ledger entry");
 
+	const deferred = holding(0);
+	deferred.qc.promptStream = null;
+	const withImage = [...steer, { type: "image", source: { type: "base64", media_type: "image/png", data: btoa("picture") } }];
+	await __test.deliverToolResults(deferred.qc, [result], withImage);
+	assert.deepEqual(deferred.qc.deferredUserMessages, [withImage]);
+
 	for (const [label, endQuery] of [["aborted", (c) => { c.aborted = true; }], ["replaced", (c) => { c.activeQuery = {}; }]]) {
 		const ended = holding(80);
 		const delivery = __test.deliverToolResults(ended.qc, [result], steer);
@@ -1666,7 +1777,7 @@ console.log("ok   Auto-Learn captures fork the main mirror when their history ma
 	const { sessionPath } = await import("../src/session-extend.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const { runner, options } = await hostBinding(parent, SessionManager.create(cwd, join(agentDir, "journal-switch")));
-	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, ...context.messages] };
+	const eligible = { ...context, messages: [{ role: "user", content: "history", timestamp: 1 }, priorAnswer, ...context.messages] };
 	await run([success("ready")], eligible, options);
 	const main = sessionPath(queries.at(-1).options.resume, cwd);
 	const sideOpts = { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:conversation:btw:scope:0` };
@@ -1703,7 +1814,7 @@ const warmThinking = { type: "stream_event", event: {
 		const textDelta = { type: "stream_event", event: {
 			type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "never publish" },
 		} };
-		for (const [cutoff, preceding, output] of [[warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
+		for (const [cutoff, preceding, output] of [[hiddenThinking, [], 1], [warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
 			const refreshed = await replay(async function* () {
 				yield warmUsage;
 				yield* preceding;
@@ -1778,6 +1889,9 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		assert.match(capped.errorMessage, /cannot enforce an output token cap/);
 		assert.equal(queries.length, before);
 	}
+}
+if (!AXES["prompt-cache-refresh"]) {
+	const before = queries.length;
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const originalConfig = readFileSync(configPath, "utf8");
 	const originalAccount = accountInfo;
@@ -1942,8 +2056,127 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		accountInfo = originalAccount;
 		writeFileSync(configPath, originalConfig);
 	}
+	console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
+} else {
+	// OMP's catalog no longer refreshes bridge models. Drive its extension timers on a virtual clock.
+	const binding = await bind();
+	const manager = SessionManager.create(agentDir, join(agentDir, "journal-idle"));
+	const settings = Settings.isolated({ "providers.cacheWarming": "idle" });
+	const { runner, options } = await hostBinding(binding, manager, undefined, settings);
+	const originalAccount = accountInfo;
+	const clock = Date.now;
+	let now = clock(), timer, pending = false;
+	const ui = {
+		sessionManager: manager, model, hasUI: true, mode: "tui", agent: { kind: "main" },
+		isIdle: () => true, hasPendingMessages: () => pending,
+		setTimeout(callback, delay) {
+			assert.equal(timer, undefined);
+			timer = { callback, delay };
+			return timer;
+		},
+		clearTimer(handle) { assert.equal(handle, timer); timer = undefined; },
+	};
+	const usage = (read, write, extra = {}) => ({ type: "stream_event", event: { type: "message_start",
+		message: { usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: read, cache_creation_input_tokens: write, ...extra } } } });
+	const seed = async (opts = {}, start = usage(0, 100_000)) => {
+		const answer = await run([start, { type: "stream_event", event: { type: "message_stop" } }, success("ready")],
+			context, { ...options, ...opts });
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	};
+	const hit = [usage(100_000, 0), hiddenThinking];
+	const fire = async (batch = hit, late = 0) => {
+		assert.equal(timer?.delay, 270_000, `expected a refresh after ${queries.at(-1).delivered.join(", ")}`);
+		const slot = timer;
+		timer = undefined;
+		now += slot.delay + late;
+		messages = batch;
+		await slot.callback();
+	};
+	try {
+		Date.now = () => now;
+		accountInfo = { apiProvider: "firstParty", subscriptionType: "max", tokenSource: "claude.ai" };
+		await seed();
+		assert.equal(timer, undefined, "headless sessions have no idle timer");
+		await startBinding(binding, ui, settings);
+		await seed({ cacheRetention: "none" });
+		await seed({}, usage(0, 1000));
+		await seed({}, usage(0, 100_000, { cache_creation: { ephemeral_1h_input_tokens: 100_000 } }));
+		assert.equal(timer, undefined, "no disabled, uneconomical or long-lived refresh");
+		await seed();
+		const source = queries.at(-1);
+		await fire();
+		const refresh = queries.at(-1);
+		assert.equal(refresh.options.resume, source.options.sessionId);
+		assert.equal(refresh.options.persistSession, false);
+		assert.equal(refresh.options.forkSession, true);
+		assert.deepEqual(refresh.delivered, ["stream_event", "system"]);
+		assert.equal(refresh.closed, true);
+		await fire([usage(0, 100_000), warmThinking]);
+		assert.equal(timer, undefined, "a miss never rearms");
+		await seed();
+		await fire([usage(100_000, 0, { input_tokens: 20_000 }), hiddenThinking]);
+		assert.equal(timer, undefined, "uncached input can make even a full cache hit too expensive to repeat");
+		await seed();
+		const before = queries.length;
+		pending = true;
+		await fire();
+		pending = false;
+		assert.equal(queries.length, before, "pending user input wins");
+		await seed();
+		await fire(hit, 31_000);
+		assert.equal(queries.length, before + 1, "a sleeping client skips a late refresh");
+		await seed();
+		const old = timer;
+		await seed();
+		assert.notEqual(timer, old);
+		const resumed = queries.length;
+		await old.callback();
+		assert.equal(queries.length, resumed, "a superseded timer cannot refresh the preceding turn");
+		for (let i = 0; i < 6; i++) await fire();
+		assert.equal(timer, undefined, "no refresh past 30 minutes idle");
+		const sideOverage = async () => {
+			const result = await run([overage, success("never")], context, { ...options,
+				parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` });
+			assert.match(result.errorMessage, /Extra Usage/);
+		};
+		await seed();
+		const stopped = timer;
+		assert.ok(stopped);
+		await sideOverage();
+		assert.equal(timer, undefined, "a side overage cancels the main timer");
+		const blockedAt = queries.length;
+		await stopped.callback();
+		assert.equal(queries.length, blockedAt, "a callback queued before cancellation cannot spend");
+		await seed();
+		assert.equal(timer, undefined, "a main turn does not silently rearm after a side overage");
+		await runner.emit({ type: "session_switch", reason: "new" });
+		await seed();
+		assert.ok(timer, "the successor session can warm after a side overage");
+		const accepted = Promise.withResolvers();
+		const running = fire(async function* (closed) {
+			yield usage(100_000, 0);
+			accepted.resolve(queries.at(-1));
+			await closed;
+		});
+		const active = await accepted.promise;
+		await sideOverage();
+		assert.equal(active.closed, true, "a side overage also closes an active main refresh");
+		await running;
+		assert.equal(timer, undefined);
+		await runner.emit({ type: "session_switch", reason: "new" });
+		await seed();
+		assert.ok(timer, "the successor session can warm after a cancelled refresh");
+		await fire([overage, ...hit]);
+		assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
+		await seed();
+		assert.equal(timer, undefined, "a later turn cannot re-enable warming after Extra Usage");
+	} finally {
+		Date.now = clock;
+		accountInfo = originalAccount;
+		await runner.emit({ type: "session_shutdown" });
+	}
+	console.log("ok   interactive idle refreshes respect cache hits, age, session ownership, pending input and billing");
 }
-console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
 {
 	const directory = join(agentDir, "journal-lifecycle");
 	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
@@ -1987,7 +2220,7 @@ console.log("ok   OMP parent, child and sibling lifecycle events close only thei
 	const warm = await run([], context, { ...options, maxTokens: 1 });
 	assert.match(warm.errorMessage, /cannot enforce an output token cap/);
 	assert.equal(queries.length, before, "no refresh is sent for an in-memory conversation");
-	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, ...context.messages] };
+	const history = { ...context, messages: [{ role: "user", content: "prior", timestamp: 1 }, priorAnswer, ...context.messages] };
 	assert.match((await run([success("never")], history, options)).errorMessage, /persistence is off/);
 	manager.appendMessage(history.messages[0]);
 	const delegated = binding.extensions[0].tools.get("AskClaude").definition;
@@ -1998,6 +2231,39 @@ console.log("ok   OMP parent, child and sibling lifecycle events close only thei
 	await runner.emit({ type: "session_shutdown" });
 }
 console.log("ok   in-memory OMP main, side, and shared delegation do not create Claude transcript artifacts");
+{
+	const { runner, options } = await hostBinding(await bind(), SessionManager.inMemory(agentDir));
+	const opus = registry.find("claude-bridge", "claude-opus-5-5");
+	const note = { role: "developer", content: [{ type: "text", text: "new note" }] };
+	const image = { type: "image", mimeType: "image/png", data: btoa("unsaved picture") };
+	const first = { ...context, messages: [note, ...context.messages] };
+	const frames = [];
+	let follow;
+	messages = async function* (closed, input) {
+		yield success("first");
+		follow = (await input.next()).value.message.content;
+		yield hiddenThinking;
+		yield success("second");
+		await closed;
+	};
+	try {
+		const answer = await registered.streamSimple(opus, first, { ...options, reasoning: "low" }).result();
+		const child = queries.at(-1);
+		assert.deepEqual(child.input, [...note.content, { type: "text", text: "test" }]);
+		const next = { ...context, messages: [...first.messages, answer, { role: "user", content: [image] }, note] };
+		const second = await registered.streamSimple(opus, next, {
+			...options, reasoning: "high", onSseEvent: e => frames.push(e.event),
+		}).result();
+		assert.equal(second.content[0]?.text, "second", second.errorMessage);
+		assert.deepEqual(follow, [{ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } }, ...note.content]);
+		assert.equal(queries.at(-1), child);
+		assert.deepEqual(child.settings, [{ effortLevel: "high" }]);
+		assert.deepEqual(frames, ["thinking_tokens"]);
+	} finally {
+		await runner.emit({ type: "session_shutdown" });
+	}
+}
+console.log("ok   unsaved multi-message prompts keep images, change effort live and rebind progress");
 {
 	const { SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager");
 	const { SecretObfuscator, deobfuscateToolArguments } = await import("@oh-my-pi/pi-coding-agent/secrets");
@@ -2024,6 +2290,28 @@ console.log("ok   in-memory OMP main, side, and shared delegation do not create 
 	}
 }
 console.log("ok   AskClaude fails closed under the owning session's Hide Secrets policy");
+{
+	const { SECRETS_MODES } = await import("@oh-my-pi/pi-coding-agent/secrets/settings");
+	for (const mode of SECRETS_MODES ?? [false, true]) {
+		const binding = await bind();
+		const delegated = binding.extensions[0].tools.get("AskClaude").definition;
+		const ctx = { ...askContext, sessionManager: SessionManager.create(agentDir, join(agentDir, `privacy-${mode}`)) };
+		await startBinding(binding, ctx, Settings.isolated({ "secrets.enabled": mode }));
+		for (const isolated of [true, false]) {
+			const before = queries.length;
+			messages = [success("delegated")];
+			const response = await delegated.execute("private", { prompt: "test", isolated }, undefined, undefined, ctx);
+			if (mode === false || mode === "off") {
+				assert.equal(queries.length, before + 1);
+				assert.match(response.content[0].text, /delegated/);
+			} else {
+				assert.equal(queries.length, before);
+				assert.match(response.content[0].text, /Hide Secrets/);
+			}
+		}
+	}
+}
+console.log("ok   AskClaude accepts only explicit off on boolean and enum privacy settings");
 {
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const original = readFileSync(configPath, "utf8");

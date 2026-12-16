@@ -75,6 +75,19 @@ test("reasoning tokens are reported when Claude Code gives them", () => {
 	assert.equal(applyClaudeUsage(blank(), {}, opus, price), undefined);
 });
 
+test("nested thinking is a breakdown of output, including an explicit zero on a later snapshot", () => {
+	const usage = blank();
+	const report = { input_tokens: 4, output_tokens: 100, reasoning_tokens: 3, output_tokens_details: { thinking_tokens: 68 } };
+	assert.equal(applyClaudeUsage(usage, report, opus, price), 68);
+	assert.equal(usage.reasoning, 68);
+	assert.equal(usage.totalTokens, 104);
+	assert.equal(usage.cost.output, 0.002);
+	applyClaudeUsage(usage, { ...report, output_tokens_details: { thinking_tokens: 0 } }, opus, price);
+	assert.equal(usage.reasoning, 0);
+	applyClaudeUsage(usage, { ...report, output_tokens_details: null }, opus, price);
+	assert.equal(usage.reasoning, 3);
+});
+
 test("registered Claude models keep OMP's list prices instead of being zeroed", () => {
 	const catalog = [{
 		id: "claude-opus-5-5", name: "Opus 5.5", reasoning: true, input: ["text", "image"],

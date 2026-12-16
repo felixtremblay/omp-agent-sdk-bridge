@@ -41,7 +41,7 @@ const HOUR_MS = 3_600_000;
 const WINDOWS: Record<string, { label: string; windowId: string; durationMs?: number; tier?: string }> = {
 	five_hour: { label: "5 hours", windowId: "5h", durationMs: 5 * HOUR_MS },
 	seven_day: { label: "7 days", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
-	seven_day_overage_included: { label: "7 days", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
+	seven_day_overage_included: { label: "7 days (incl. Extra Usage)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS },
 	seven_day_opus: { label: "7 days (Opus)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS, tier: "opus" },
 	seven_day_sonnet: { label: "7 days (Sonnet)", windowId: "7d", durationMs: 7 * 24 * HOUR_MS, tier: "sonnet" },
 	overage: { label: "Extra Usage", windowId: "extra" },
@@ -93,6 +93,13 @@ export function recordRateLimit(state: UsageState, info: ReportedRateLimit | und
 		};
 		changed = true;
 	}
+	if (changed) {
+		for (const [type, window] of Object.entries(state.windows)) {
+			if (window.seenAt < now && window.resetsAt !== undefined && window.resetsAt * 1000 <= now) {
+				delete state.windows[type];
+			}
+		}
+	}
 	return changed;
 }
 
@@ -135,13 +142,22 @@ export function buildUsageReport(provider: string, state: UsageState, now = Date
 	});
 	if (!types.length) return null;
 	const limits = [];
-	let latest = 0;
+	const latest = Math.max(...types.map(type => state.windows[type].seenAt));
 	for (const type of types) {
 		const seen = state.windows[type];
-		latest = Math.max(latest, seen.seenAt);
 		const meta = WINDOWS[type] ?? { label: type, windowId: type };
 		// A window that has reset since Claude Code last reported it starts again from zero.
 		const reset = seen.resetsAt !== undefined && seen.resetsAt * 1000 <= now;
+		if (reset) {
+			// Keep an idle reset at zero, but not a window superseded by another observation.
+			if (seen.seenAt < latest && seen.resetsAt * 1000 <= latest) continue;
+			if (types.some(peer => {
+				const other = WINDOWS[peer];
+				if (!other || other.windowId !== meta.windowId || other.tier !== meta.tier) return false;
+				const at = state.windows[peer].resetsAt;
+				return at === undefined || at * 1000 > now;
+			})) continue;
+		}
 		const used = reset ? 0 : Math.min(Math.max(seen.utilization, 0), 1);
 		limits.push({
 			id: `${provider}:${type}`,

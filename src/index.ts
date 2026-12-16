@@ -5,6 +5,10 @@ import { filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
 import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createModelManager } from "@oh-my-pi/pi-catalog";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
+import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { getCacheWarmingDelayMs, observedPromptCacheTier, resolvePromptCacheTier } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -21,7 +25,7 @@ import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from 
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
-import { PROVIDER_ID, messageContentToText, convertPiMessages, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
 import { buildVariantModels, buildModels, claudeCodeModelId, parseVariantId, type LongContextSettings, resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
@@ -38,7 +42,7 @@ import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
 import { applyClaudeUsage, type UsageTarget } from "./usage.js";
-import { subscriptionWarmingAction } from "./cache-warming.js";
+import { idleWarmWorthwhile, subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
@@ -184,6 +188,8 @@ interface StartedQuery {
 /** Explicit billing holds input until this subprocess reports its route. Usage
  * observations share that metadata request where applicable but never control it. */
 function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession().provider.settings.billing ?? "inherit"): StartedQuery {
+	const owner = bridgeSession();
+	const epoch = owner.epoch;
 	const input = args.prompt;
 	const gated = async function* () {
 		// A transport may pull synchronously inside query(), before ready is assigned.
@@ -204,6 +210,11 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 	const env = args.options?.env ?? process.env;
 	return { sdkQuery, ready, accountInfo, reportLimit(info, current) {
 		if (info) {
+			// Side conversations, captures and foreground turns share this session's billing route.
+			if (epoch === owner.epoch && isExtraUsage(info) && !owner.provider.settings.allowExtraUsage) {
+				owner.warmBlocked = true;
+				discardWarmRecipe(owner);
+			}
 			path ??= usageStatePath(env, args.options?.cwd);
 			const seenAt = Date.now();
 			void accountInfo().then((owner) => {
@@ -329,6 +340,7 @@ interface WarmRecipe {
 	personality?: string;
 	options: SdkOptions;
 	onSubscription: boolean;
+	clearTimer?: () => void;
 	cancel?: () => void;
 }
 
@@ -338,7 +350,7 @@ class BridgeSession {
 	sessions = new Map<string, SessionState>();
 	warmRecipe?: WarmRecipe;
 	warmRevision = 0;
-	warmBlocked = new Set<string>();
+	warmBlocked = false;
 	pendingToolRecoveries = new Map<string, { toolIds: readonly string[]; error?: string }>();
 	lastCalls = new Map<string, PrevCall>();
 	rewrittenSessions = new Map<string, string>();
@@ -450,7 +462,8 @@ function isCapturePrompt(message: Context["messages"][number] | undefined): bool
 function isCaptureTurn(messages: Context["messages"]): boolean {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message.role === "user" || message.role === "developer") return isCapturePrompt(message);
+		if (isCapturePrompt(message)) return true;
+		if (message.role === "user") return false;
 	}
 	return false;
 }
@@ -459,50 +472,42 @@ function isCaptureTool(name: string | undefined): boolean {
 	return name === "learn" || name === "manage_skill";
 }
 
-/** Extract the last user message from context as a prompt string. Returns null if last message is not a user message. */
-function extractUserPrompt(messages: Context["messages"]): string | null {
-	const last = messages[messages.length - 1];
-	if (!last || (last.role !== "user" && last.role !== "developer")) return null;
-	if (typeof last.content === "string") return last.content;
-	const text = messageContentToText(last.content);
-	// Without a private acknowledgment, Claude Code may retry a thinking-only completion.
-	return isCapturePrompt(last) && text.endsWith(CAPTURE_SILENT_ENDING)
-		? text.slice(0, -CAPTURE_SILENT_ENDING.length) + CAPTURE_COMPLETION : text;
+/** Claude Code treats a user record at the end of a resumed mirror as an interrupted turn. */
+function promptStart(messages: Context["messages"], replay: boolean): number {
+	let start = messages.length;
+	while (start > 0) {
+		const message = messages[start - 1];
+		if (message.role !== "user" && message.role !== "developer" && !(replay && isInvisibleReply(message))) break;
+		start--;
+	}
+	return start;
 }
 
-/** Extract the last user message as ContentBlockParam[] (preserving images).
- *  Returns null if no images — caller should fall back to string prompt. */
-function extractUserPromptBlocks(messages: Context["messages"]): ContentBlockParam[] | null {
-	const last = messages[messages.length - 1];
-	if (!last || (last.role !== "user" && last.role !== "developer")) return null;
-	if (typeof last.content === "string") {
-		debug(`extractUserPromptBlocks: content is string (length=${last.content.length})`);
-		return null;
-	}
-	if (!Array.isArray(last.content)) {
-		debug(`extractUserPromptBlocks: content is ${typeof last.content}`);
-		return null;
-	}
-	debug(`extractUserPromptBlocks: ${last.content.length} blocks, types=${last.content.map((b: any) => b.type).join(",")}`);
-	let hasImage = false;
+/** Also collects steers interleaved with tool results, in the order OMP delivered them. */
+function promptBlocks(messages: Context["messages"], start: number): ContentBlockParam[] | null {
 	const blocks: ContentBlockParam[] = [];
-	for (const block of last.content) {
-		if (block.type === "text" && block.text) {
-			blocks.push({ type: "text", text: block.text });
-		} else if (block.type === "image") {
-			debug(`image block: mimeType=${(block as any).mimeType}, data length=${((block as any).data ?? "").length}, keys=${Object.keys(block).join(",")}`);
-			if (!(block as any).data || !(block as any).mimeType) {
-				debug(`image block missing data or mimeType, skipping`);
-				continue;
+	for (let i = start; i < messages.length; i++) {
+		const message = messages[i];
+		if (message.role !== "user" && message.role !== "developer") continue;
+		const content = message.content;
+		if (typeof content === "string" || !content.some(block => block.type === "image")) {
+			let text = messageContentToText(content);
+			if (isCapturePrompt(message) && text.endsWith(CAPTURE_SILENT_ENDING)) {
+				text = text.slice(0, -CAPTURE_SILENT_ENDING.length) + CAPTURE_COMPLETION;
 			}
-			hasImage = true;
-			blocks.push({
-				type: "image",
-				source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data },
-			});
+			if (text) blocks.push({ type: "text", text });
+			continue;
+		}
+		for (const block of content) {
+			if (block.type === "text" && block.text) blocks.push({ type: "text", text: block.text });
+			else if (block.type === "image" && block.data && block.mimeType) {
+				blocks.push({ type: "image", source: {
+					type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data,
+				} });
+			}
 		}
 	}
-	return hasImage ? blocks : null;
+	return blocks.length ? blocks : null;
 }
 
 function emptyUsage(): Usage {
@@ -583,23 +588,73 @@ function isErrorResult(message: SDKMessage): boolean {
 // exact request tail is a replay, and it can only read a completed mirror.
 function readyWarmRecipe(owner: BridgeSession, model: Model<any>): WarmRecipe | undefined {
 	const recipe = owner.warmRecipe;
-	if (recipe?.model === model.id && !recipe.cancel && !owner.warmBlocked.has(recipe.sessionKey) &&
+	if (recipe?.model === model.id && !recipe.cancel && !recipe.clearTimer && !owner.warmBlocked &&
 		owner.sessions.get(recipe.sessionKey) === recipe.mirror) return recipe;
 	return undefined;
 }
 
 function discardWarmRecipe(owner: BridgeSession): void {
 	owner.warmRevision++;
-	owner.warmRecipe?.cancel?.();
+	const recipe = owner.warmRecipe;
 	owner.warmRecipe = undefined;
+	recipe?.clearTimer?.();
+	recipe?.cancel?.();
+}
+
+// OMP 19.5+ schedules only providers with an explicit catalog refresh method.
+// Never compete with OMP's own warmer or keep an unattended session running.
+function armIdleRefresh(owner: BridgeSession, model: Model, recipe: WarmRecipe, usage: Usage): void {
+	const { ctx, settings } = owner;
+	if (!AXES["prompt-cache-refresh"] || resolveCatalogPolicy(model).promptCacheRefresh !== undefined ||
+		!settings || ctx?.mode !== "tui" || !ctx.hasUI || ctx.agent.kind !== "main") return;
+	const enabled = () => cfgProvidersCacheWarming.get(settings) === "idle" && cfgProvidersCacheRetention.get(settings) !== "none";
+	const tier = observedPromptCacheTier(usage);
+	const ttl = tier === "long" ? 3600 : tier === "short" ? 300 : promptCacheSeconds(owner.provider.settings.promptCacheTtl);
+	const tokens = usage.cacheRead + usage.cacheWrite;
+	const last = owner.lastCalls.get(recipe.sessionKey);
+	if (!last || !tokens || ttl !== 300 || !enabled()) return;
+	const delay = getCacheWarmingDelayMs(ttl * 1000);
+	if (!delay) return;
+	const journalId = ctx.sessionManager.getSessionId();
+	const until = Date.now() + 30 * 60_000;
+	const breakEven = recipe.onSubscription && owner.provider.settings.cacheWarming !== "omp";
+	// Uncached input can move the whole request into a higher pricing tier.
+	const estimate = emptyUsage();
+	estimate.input = usage.input;
+	estimate.cacheRead = tokens;
+	estimate.output = 512;
+	const { cacheRead, total: initialCost } = calculateCost(model, estimate);
+	estimate.cacheRead = 0;
+	estimate.cacheWrite = tokens;
+	const missCost = calculateCost(model, estimate).cacheWrite - cacheRead;
+	const schedule = (touchedAt: number, warmCost: number) => {
+		const now = Date.now();
+		const due = Math.max(now, touchedAt + delay);
+		const deadline = Math.min(until, touchedAt + ttl * 1000 - 10_000);
+		if (due >= deadline || owner.warmRecipe !== recipe || !idleWarmWorthwhile(warmCost, missCost, breakEven)) return;
+		const timer = ctx.setTimeout(async () => {
+			recipe.clearTimer = undefined;
+			const started = Date.now();
+			if (started >= deadline || readyWarmRecipe(owner, model) !== recipe || !enabled() ||
+				!ctx.isIdle() || ctx.hasPendingMessages() || ctx.model?.provider !== PROVIDER_ID || ctx.model.id !== model.id ||
+				!ctx.sessionManager.getSessionFile() || ctx.sessionManager.getSessionId() !== journalId ||
+				cfgImagesBlockImages.get(settings)) return;
+			const result = await bridgeScope.run(owner, () => runCacheWarm(model, recipe, AbortSignal.timeout(Math.min(30_000, until - started))));
+			if (result.stopReason === "stop" && result.usage.cacheWrite === 0 && result.usage.cacheRead >= tokens * 0.8) {
+				schedule(started, result.usage.cost.total);
+			}
+		}, due - now);
+		recipe.clearTimer = () => ctx.clearTimer(timer);
+	};
+	schedule(last.startedAt, initialCost);
 }
 
 async function runCacheWarm(
 	model: Model<any>,
 	recipe: WarmRecipe,
 	signal: AbortSignal | undefined,
-	stream: AssistantMessageEventStream,
-): Promise<void> {
+	stream?: AssistantMessageEventStream,
+): Promise<AssistantMessage> {
 	const owner = bridgeSession();
 	const { settings: providerSettings } = owner.provider;
 	const journal = owner.ctx?.sessionManager;
@@ -658,7 +713,6 @@ async function runCacheWarm(
 				const info = message.rate_limit_info;
 				limit = started.reportLimit(info, limit);
 				if (isExtraUsage(info) && !providerSettings.allowExtraUsage) {
-					owner.warmBlocked.add(recipe.sessionKey);
 					close();
 					throw new Error(EXTRA_USAGE_STOP_MESSAGE);
 				}
@@ -669,7 +723,7 @@ async function runCacheWarm(
 					if (startedAt === undefined) {
 						startedAt = Date.now();
 						// OMP needs a partial to count usage if the refresh is cancelled.
-						stream.push({ type: "start", partial: output });
+						stream?.push({ type: "start", partial: output });
 					}
 				} else if (event.type === "message_delta" && event.usage && startedAt !== undefined) {
 					updateUsage(output, event.usage as unknown as Record<string, unknown>, model);
@@ -680,6 +734,10 @@ async function runCacheWarm(
 					if (startedAt === undefined) throw new Error("Claude Code returned no cache-refresh usage");
 					break;
 				}
+			} else if (message.type === "system" && message.subtype === "thinking_tokens") {
+				close();
+				if (startedAt === undefined) throw new Error("Claude Code returned no cache-refresh usage");
+				break;
 			} else if (message.type === "assistant" || message.type === "result") {
 				close();
 				throw new Error(message.type === "result" && isErrorResult(message)
@@ -689,7 +747,8 @@ async function runCacheWarm(
 		if (cancelled) throw new Error("Operation aborted");
 		if (sdkQuery) throw new Error("Claude Code ended before the cache-refresh cutoff");
 	} catch (error) {
-		output.stopReason = cancelled || signal?.aborted ? "aborted" : "error";
+		// An overage on this refresh cancels it too, but must surface as a billing stop.
+		output.stopReason = (cancelled || signal?.aborted) && !isExtraUsage(limit) ? "aborted" : "error";
 		output.errorMessage = output.stopReason === "aborted" ? "Operation aborted" : explainRateLimitFailure(errorMessage(error), limit);
 	} finally {
 		close();
@@ -712,14 +771,17 @@ async function runCacheWarm(
 		// keep the charge only in the ledger, including for the partial
 		// message OMP retains on cancellation.
 		if (!sameJournal) output.usage = emptyUsage();
-		markStreamComplete(stream);
-		if (output.stopReason === "stop") {
-			stream.push({ type: "done", reason: "stop", message: output });
-		} else {
-			stream.push({ type: "error", reason: output.stopReason === "aborted" ? "aborted" : "error", error: output });
+		if (stream) {
+			markStreamComplete(stream);
+			if (output.stopReason === "stop") {
+				stream.push({ type: "done", reason: "stop", message: output });
+			} else {
+				stream.push({ type: "error", reason: output.stopReason === "aborted" ? "aborted" : "error", error: output });
+			}
+			stream.end();
 		}
-		stream.end();
 	}
+	return output;
 }
 
 async function runOneShot(
@@ -1015,21 +1077,16 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 // Log strings still say "Case 1/2/3/4" so existing diagnostics (int-cache.sh,
 // int-session-resume.mjs) keep grepping the same anchors.
 function syncSharedSession(
-	messages: Context["messages"],
+	priorMessages: Context["messages"],
 	cwd: string,
 	customToolNameToSdk?: Map<string, string>,
 	modelId?: string,
 	key: string = DEFAULT_SESSION_KEY,
 	replaceActiveQuery = false,
-	history = messages.map(messageFingerprint),
+	history = priorMessages.map(messageFingerprint),
 	forkSource?: SessionState,
 ): SyncResult {
 	const slot = sessionSlot(key);
-	const last = messages[messages.length - 1];
-	// A replacement or retry can start after a tool result rather than a prompt.
-	// All the completed results must be in the resumed mirror.
-	const priorMessages = last?.role === "toolResult" || (replaceActiveQuery && last?.role !== "user" && last?.role !== "developer")
-		? messages : messages.slice(0, -1);
 	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
 	if (slot.s && !replaceActiveQuery) {
 		const state = slot.s;
@@ -1100,7 +1157,7 @@ function syncSharedSession(
 	// REBUILD path
 	// A closing SDK process may still append to the old mirror.
 	if (priorMessages.length === 0) {
-		debug(`Case 1: clean start, ${messages.length} total messages`);
+		debug(`Case 1: clean start, ${history.length} total messages`);
 		return { sessionId: null, path: "clean-start" };
 	}
 	const previousSessionId = slot.s?.sessionId;
@@ -1123,6 +1180,7 @@ function syncSharedSession(
 		...(modelId ? { model: modelId } : {}),
 	});
 	convertAndImportMessages(session, priorMessages, customToolNameToSdk, modelId);
+	if (!session.messages.length) return { sessionId: null, path: "clean-start" };
 	writeNewMirror(session);
 	verifyWrittenSession(session.jsonlPath, session.sessionId, session.messages.length, cwd);
 	slot.s = { sessionId: session.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(session.sessionId, cwd), cleanCursor: priorMessages.length };
@@ -1470,7 +1528,8 @@ function markStreamComplete(stream: AssistantMessageEventStream | null): void {
 	if (stream) completedStreams.add(stream as object);
 }
 
-function claimCurrentPiStream(stream: AssistantMessageEventStream, label: string, c: QueryContext): void {
+function claimCurrentPiStream(stream: AssistantMessageEventStream, label: string, c: QueryContext, options: SimpleStreamOptions | undefined): void {
+	c.bindObservers(options);
 	if (c.currentPiStream && !completedStreams.has(c.currentPiStream as object)) {
 		debug(`WARNING: currentPiStream overwritten before terminal event (${label}); activeQuery=${Boolean(c.activeQuery)} pendingHandlers=${c.pendingToolCalls.size}`);
 	}
@@ -1525,6 +1584,7 @@ function processStreamEvent(
 		clearOpenBlockIndices(c);
 		c.responseStart = c.turnBlocks.length;
 		c.streamResponseId = event.message?.id;
+		c.lastAssistantUuid = undefined;
 		c.streamedResponse = true;
 		c.streamedStop = false;
 		c.replacementPrefix = undefined;
@@ -1767,6 +1827,7 @@ async function consumeQuery(
 		// Every request's usage, whether or not an OMP stream is open to show it.
 		if (message.type === "stream_event") {
 			if (message.parent_tool_use_id) continue;
+			queryCtx.reportProgress(message, model);
 			meter.event(message.event);
 			if (message.event.type === "message_start") completed = false;
 		}
@@ -1774,6 +1835,7 @@ async function consumeQuery(
 		// Handled whether or not an OMP stream is open: after a tool call the stream is
 		// closed, and a failure or rate limit arriving then must still be recorded.
 		if (message.type === "system") {
+			queryCtx.reportProgress(message, model);
 			if ((message as any).subtype === "init" && (message as any).session_id) {
 				capturedSessionId = (message as any).session_id;
 			}
@@ -1816,7 +1878,10 @@ async function consumeQuery(
 			completed = !moreInput;
 			queryCtx.rateLimitStop = undefined;
 		}
-		if (message.type === "assistant" && !message.parent_tool_use_id) queryCtx.lastAssistantUuid = message.uuid;
+		if (message.type === "assistant" && !message.parent_tool_use_id) {
+			queryCtx.lastAssistantUuid = message.message.content.some(block =>
+				block.type === "tool_use" || (block.type === "text" && block.text.trim())) ? message.uuid : undefined;
+		}
 		if (!queryCtx.currentPiStream || !queryCtx.turnOutput) continue;
 
 		switch (message.type) {
@@ -1902,31 +1967,18 @@ function newestHistoryRewrite(messages: Context["messages"]): number {
 	return newest;
 }
 
-/** Messages OMP appended during/after this turn's tool results (steers), as content blocks. */
-function steerBlocks(messages: Context["messages"], fromIndex?: number): ContentBlockParam[] | null {
-	let slice: Context["messages"];
-	if (fromIndex !== undefined) {
-		slice = messages.slice(fromIndex).filter((m) => m.role === "user" || m.role === "developer");
-	} else {
-		let i = messages.length;
-		while (i > 0 && (messages[i - 1].role === "user" || messages[i - 1].role === "developer")) i--;
-		slice = messages.slice(i);
-	}
-	const blocks: ContentBlockParam[] = [];
-	for (const m of slice) {
-		const content = (m as { content?: unknown }).content;
-		if (typeof content === "string") {
-			if (content.trim()) blocks.push({ type: "text", text: content });
-			continue;
-		}
-		for (const block of Array.isArray(content) ? content : []) {
-			if (block.type === "text" && block.text) blocks.push({ type: "text", text: block.text });
-			else if (block.type === "image" && block.data && block.mimeType) {
-				blocks.push({ type: "image", source: { type: "base64", media_type: block.mimeType as Base64ImageSource["media_type"], data: block.data } });
-			}
-		}
-	}
-	return blocks.length ? blocks : null;
+/** Change only session-scoped effort, before Claude receives the next prompt or tool results. */
+function effortDispatch(c: QueryContext, thinking: ThinkingPlan, key: string, dispatch?: NotifyDispatch): NotifyDispatch | undefined {
+	const plan = c.modelPlan!;
+	if (plan.thinking.effort === thinking.effort) return dispatch;
+	const child = c.activeQuery!;
+	return async () => {
+		if (dispatch) await dispatch();
+		if (c.activeQuery !== child || c.aborted || c.extraUsageBlocked) return;
+		await child.applyFlagSettings({ effortLevel: thinking.effort ?? null });
+		plan.thinking = thinking;
+		c.fingerprint = { ...c.fingerprint!, thinking: key };
+	};
 }
 
 /**
@@ -1967,12 +2019,7 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 				debug("provider: steer push rejected; replaying after the query instead");
 			}
 		}
-		if (!delivered) {
-			// No open input (e.g. a continuation query): fall back to replaying it as
-			// a follow-up once the query ends.
-			const text = steer.filter((b) => b.type === "text").map((b) => (b as { text: string }).text).join("\n");
-			if (text) c.deferredUserMessages.push(text);
-		}
+		if (!delivered) c.deferredUserMessages.push(steer);
 	}
 	for (const result of results) {
 		const id = result.toolCallId;
@@ -2111,7 +2158,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	if (unsupportedChoice) {
 		throw new Error("claude-bridge: the Agent SDK cannot enforce a required or named tool choice.");
 	}
-	// The live SDK child cannot change its model, thinking plan, cwd, system prompt, or tools mid-query.
+	// Effort can change on the live child. Changes to the rest of the plan require a replacement.
 	const cliModel = cliModelFor(model, owner.provider);
 	const thinking = planThinking(model, options ?? {});
 	const cwd = options?.cwd ?? process.cwd();
@@ -2135,7 +2182,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		!historyMatches(resultCtx.history, history, resultCtx.history.length) ||
 		resultCtx.toolAssistant !== history[resultCtx.history.length] ||
 		runningPlan?.cliModel !== cliModel ||
-		runningPlan.thinking.effort !== thinking.effort ||
 		runningPlan.thinking.disabled !== thinking.disabled ||
 		runningPlan.thinking.display !== thinking.display ||
 		(runningPlan.cwd !== undefined && runningPlan.cwd !== cwd) ||
@@ -2147,7 +2193,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// (everything after the last assistant message) and match against waiting MCP
 	// handlers. Results that arrive before their handler get queued in pendingResults.
 	if (resultCtx && !replacement) {
-		claimCurrentPiStream(stream, "tool-result", resultCtx);
+		claimCurrentPiStream(stream, "tool-result", resultCtx, options);
 		resultCtx.resetTurnState(model);
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
 		resultCtx.setSignal?.(options?.signal);
@@ -2157,10 +2203,11 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		// results are released, so Claude Code takes it in at this tool boundary and
 		// answers it mid-turn, as a native agent would. Without this, Claude only saw
 		// e.g. "Wait interrupted by message." and went back to waiting.
-		const steer = steerBlocks(context.messages, resultStopIdx + 1);
+		const steer = promptBlocks(context.messages, resultStopIdx + 1);
 		const dispatchEpoch = owner.epoch;
 		const retire = resultCtx.retire;
-		void deliverToolResults(resultCtx, allResults, steer, dispatch).catch((error) => {
+		const beforeResults = effortDispatch(resultCtx, thinking, planFingerprint.thinking, dispatch);
+		void deliverToolResults(resultCtx, allResults, steer, beforeResults).catch((error) => {
 			if (!resultCtx.activeQuery) return;
 			const sessionEnded = owner.closed || owner.epoch !== dispatchEpoch;
 			const aborted = sessionEnded || resultCtx.aborted || Boolean(options?.signal?.aborted);
@@ -2208,27 +2255,30 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	pendingToolRecoveries.delete(sessionKey);
 
+	const start = promptStart(context.messages, persistent);
 	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
-			model.id, cwd, choice === "none", thinking, promptParts, context.tools, providerSettings,
+			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
 		])).digest("hex") : undefined;
 	if (memoryKey) {
 		for (const active of activeQueryContexts) {
 			const memory = active.memory;
 			if (active.sessionKey !== sessionKey || !memory?.idle || active.aborted) continue;
 			if (memory.requestKey === memoryKey && lastMsgRole === "user" &&
-				historyRewriteAt <= active.historyRewriteAt && history.length === active.history.length + 2 &&
+				historyRewriteAt <= active.historyRewriteAt && start === active.history.length + 1 &&
 				historyMatches(active.history, history, active.history.length) &&
 				memory.finalAssistant === history[active.history.length]) {
-				const content = extractUserPromptBlocks(context.messages) ?? extractUserPrompt(context.messages);
+				const content = promptBlocks(context.messages, start);
 				if (!content) throw new Error("claude-bridge: continuation has no user prompt.");
-				if (dispatch) {
-					await dispatch();
+				const beforePrompt = effortDispatch(active, thinking, planFingerprint.thinking, dispatch);
+				if (beforePrompt) {
+					await beforePrompt();
+					options?.signal?.throwIfAborted();
 					if (!active.activeQuery || active.aborted || !memory.idle) throw new Error("Session ended before dispatch");
 				}
 				memory.idle = false;
 				active.history = history;
-				claimCurrentPiStream(stream, "memory-follow-up", active);
+				claimCurrentPiStream(stream, "memory-follow-up", active, options);
 				active.resetTurnState(model);
 				active.deliveredToolIds = undefined;
 				active.turnToolCallIds = [];
@@ -2263,7 +2313,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			active.retire?.();
 		}
 	}
-	claimCurrentPiStream(stream, "fresh-query", queryCtx);
+	claimCurrentPiStream(stream, "fresh-query", queryCtx, options);
 	queryCtx.resetTurnState(model);
 	queryCtx.deliveredToolIds = resultIds ? [...resultIds] : undefined;
 	queryCtx.historyRewriteAt = historyRewriteAt;
@@ -2281,9 +2331,10 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	try {
 		env = childEnv();
 		if (persistent) {
-			syncResult = syncSharedSession(context.messages, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
+			const prior = start === context.messages.length ? context.messages : context.messages.slice(0, start);
+			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
-			if (context.messages.length !== 1 || lastMsgRole !== "user") {
+			if (start !== 0 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
 			}
 			syncResult = { sessionId: null, path: "clean-start" };
@@ -2302,12 +2353,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const warmRevision = owner.warmRevision;
 	// --session-id is allowed with --resume only for a fork, which needs its own ID.
 	const freshSessionId = !persistent || (resumeSessionId && !fork) ? undefined : randomUUID();
-	const promptBlocks = extractUserPromptBlocks(context.messages);
-	let promptText = extractUserPrompt(context.messages) ?? (resultIds ? "[continue]" : "");
-
-	// Guard: empty prompt means the last context message isn't a user message.
-	// This should never happen with per-query state — dump diagnostics if it does.
-	if (!promptText && !promptBlocks) {
+	const input = promptBlocks(context.messages, start);
+	if (!input && !resultIds) {
 		diagDump("empty_prompt", {
 			contextLength: context.messages.length,
 			lastMsgRole: lastMsg?.role,
@@ -2317,14 +2364,12 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			sharedSession: slot.s ? { sessionId: slot.s.sessionId.slice(0, 8), cursor: slot.s.cursor } : null,
 			messageRoles: context.messages.map((m, i) => `[${i}]${m.role}`).join(" "),
 		});
-		// Recover: use a continuation prompt so the SDK doesn't send an empty text block
-		promptText = "[continue]";
 	}
 
 	// Long-lived input carries mid-turn steers, and ordinary follow-ups when
 	// there is no saved transcript to resume.
 	const promptStream = makePromptStream();
-	void promptStream.push(userMessage(promptBlocks ?? [{ type: "text", text: promptText }])).catch(() => {});
+	void promptStream.push(userMessage(input ?? [{ type: "text", text: "[continue]" }])).catch(() => {});
 	queryCtx.promptStream = promptStream;
 	const noTools = choice === "none";
 	queryCtx.toolsDisabled = sideRequest || noTools;
@@ -2384,7 +2429,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	const epoch = owner.epoch;
 	// Each request Claude Code makes for this turn goes to the usage ledger.
-	const fingerprint = callFingerprint(
+	queryCtx.fingerprint = callFingerprint(
 		[systemPromptAppend, personaStyle ? promptParts.personality : undefined],
 		mcpTools,
 		[thinkingOptions(thinking), thinking.display],
@@ -2395,7 +2440,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		recordCall(
 			{ ts: startedAt, kind: "turn", model: model.id, session: sessionKey.slice(-8), sync: index === 0 ? sync : "in-query", ...tokens, ...(aborted ? { aborted } : {}), ...(heldMs ? { heldMs } : {}) },
 			epoch === owner.epoch && !ephemeral ? sessionKey : undefined,
-			fingerprint,
+			queryCtx.fingerprint,
 		);
 	}, (startedAt, tokens) => {
 		queryCtx.cacheReadableAt = Math.max(queryCtx.cacheReadableAt, cacheReadableAt(startedAt, tokens.cacheWrite));
@@ -2406,7 +2451,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		`model=${cliModel} msgs=${context.messages.length} tools=${mcpTools.length}`,
 		`resume=${resumeSessionId?.slice(0, 8) ?? "none"}${fork ? " (fork)" : ""} effort=${thinking.effort ?? (thinking.disabled ? "off" : "default")}`,
 		`append=${systemPromptAppend?.length ?? 0}ch persona=${personaStyle ? "output-style" : promptParts.personality ? "appended" : "none"} strictMcp=${strictMcpConfigEnabled} session=${sessionKey}${sideRequest ? " (side)" : ""}`,
-		`promptLen=${promptText.length} promptBlocks=${promptBlocks?.length ?? 0}`);
+		`promptBlocks=${input?.length ?? 0}`);
 
 	// 3. Start SDK query and claim it for this context
 	let wasAborted = false;
@@ -2419,7 +2464,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let turnSignal: AbortSignal | undefined;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
-	const canWarm = persistent && !sideRequest && !ephemeral && !syncResult.preserveSharedSession && !owner.warmBlocked.has(sessionKey);
+	const canWarm = persistent && !sideRequest && !ephemeral && !syncResult.preserveSharedSession && !owner.warmBlocked;
 	let onSubscription = providerSettings.billing === "subscription";
 	if (canWarm && providerSettings.cacheWarming !== "omp" && (providerSettings.billing ?? "inherit") === "inherit") {
 		void started.accountInfo().then(info => {
@@ -2437,7 +2482,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const requestAbort = () => {
 		// interrupt() asks the CLI to stop gracefully; close() kills it immediately.
 		// Both are needed — interrupt alone lets the current API call finish.
-		const active = queryCtx.activeQuery as Query | null;
+		const active = queryCtx.activeQuery;
 		void active?.interrupt().catch(() => {});
 		try { active?.close(); } catch {}
 	};
@@ -2449,7 +2494,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		activeQueryContexts.delete(queryCtx);
 		setSignal(undefined);
 		turnMeter.close();
-		try { (queryCtx.activeQuery as Query | null)?.close(); } catch {}
+		queryCtx.bindObservers();
+		try { queryCtx.activeQuery?.close(); } catch {}
 		for (const pending of queryCtx.pendingToolCalls.values()) {
 			pending.resolve({ content: [{ type: "text", text: "Query ended" }], isError: true });
 		}
@@ -2566,7 +2612,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			try {
 				while (queryCtx.deferredUserMessages.length > 0 && !wasAborted) {
 					const steerPrompt = queryCtx.deferredUserMessages.shift()!;
-					debug(`provider: replaying deferred user message (${steerPrompt.length} chars)`);
+					debug(`provider: replaying deferred user message (${steerPrompt.length} blocks)`);
+					queryCtx.lastAssistantUuid = undefined;
 					if (queryCtx.turnStarted && queryCtx.turnOutput) {
 						clearOpenBlockIndices(queryCtx);
 						queryCtx.responseStart = queryCtx.turnBlocks.length;
@@ -2588,13 +2635,16 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 					// --session-id can't accompany --resume; a continuation resumes the fork itself.
 					const { sessionId: _freshId, forkSession: _fork, resumeSessionAt: _at, ...baseOptions } = queryOptions;
-					const contOptions = { ...baseOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+					const contOptions = { ...baseOptions, ...thinkingOptions(queryCtx.modelPlan.thinking), resume: resumeId, ...makeCliDebugOptions("continuation") };
 					sdkQuery.close();
-					const continuation = startQuery({ prompt: steerPrompt, options: contOptions });
+					const continuation = startQuery({
+						prompt: (async function* () { yield userMessage(steerPrompt); })(),
+						options: contOptions,
+					});
 					const { sdkQuery: contQuery, ready: continuationReady } = continuation;
 					queryCtx.activeQuery = contQuery;
 
-					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptLen=${steerPrompt.length}`);
+					debug(`provider: continuation query, model=${cliModel}, resume=${resumeId.slice(0, 8)}, promptBlocks=${steerPrompt.length}`);
 
 					const contMeter = newTurnMeter("continuation");
 					const stopContExtraUsage = () => {
@@ -2628,8 +2678,13 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 				if (!tornDown) queryCtx.activeQuery = sdkQuery;
 			}
 			if (slot.s?.completed && slot.s.sessionId === queryCtx.mirrorSessionId && queryCtx.turnOutput) {
-				slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
-				slot.s.finalUuid = queryCtx.lastAssistantUuid;
+				if (isInvisibleReply(queryCtx.turnOutput)) {
+					// No UUID or clean checkpoint survives a loader dropping this reply.
+					slot.s = { sessionId: slot.s.sessionId, cursor: queryCtx.history.length, cwd, history: queryCtx.history, needsRebuild: true };
+				} else {
+					slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
+					slot.s.finalUuid = queryCtx.lastAssistantUuid;
+				}
 				if (isSideConversation(sessionKey)) {
 					// OMP's /btw replays only concatenated visible text without thinking blocks.
 					const visible = queryCtx.turnOutput.content
@@ -2655,14 +2710,16 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			teardown();
 			const mirror = slot.s;
 			const lastRequestMessage = queryCtx.lastRequestMessage ?? lastMsg;
-			if (canWarm && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision) {
+			if (canWarm && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision &&
+				resolvePromptCacheTier(model, options) !== undefined) {
 				// Do not retain the child environment or live MCP handlers in a recipe.
 				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 					debug: _debug, debugFile: _file, extraArgs: { "replay-user-messages": _replay, ...warmArgs } = {}, ...base } = queryOptions;
 				owner.warmRecipe = { sessionKey, model: model.id, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
 					personality: personaStyle ? promptParts.personality : undefined,
-					options: { ...base, extraArgs: warmArgs }, onSubscription };
+					options: { ...base, ...thinkingOptions(queryCtx.modelPlan.thinking), extraArgs: warmArgs }, onSubscription };
+				armIdleRefresh(owner, model, owner.warmRecipe, queryCtx.turnOutput!.usage);
 			}
 			finalizeCurrentStream(queryCtx, queryCtx.turnOutput?.stopReason);
 		})
@@ -2769,9 +2826,8 @@ async function promptAndWait(
 	if (!options.isolated && options.context?.length) {
 		if (!options.persistent) throw new Error("AskClaude shared history requires a persistent OMP session. Use isolated delegation instead.");
 		if (!options.sessionId) throw new Error("AskClaude shared context requires an OMP session identity");
-		const contextWithPrompt = [...options.context, { role: "user" as const, content: prompt, timestamp: Date.now() }];
 		const sessionKey = `askclaude:${options.sessionId}`;
-		resumeSessionId = syncSharedSession(contextWithPrompt, cwd, undefined, cliModel, sessionKey).sessionId;
+		resumeSessionId = syncSharedSession(options.context, cwd, undefined, cliModel, sessionKey).sessionId;
 	}
 
 	const policy = askClaudeToolPolicy(mode);
@@ -2966,7 +3022,7 @@ export default async function (pi: ExtensionAPI) {
 	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
 		owner.epoch++;
 		discardWarmRecipe(owner);
-		owner.warmBlocked.clear();
+		owner.warmBlocked = false;
 		for (const stop of owner.stopQueries) stop();
 		owner.stopQueries.clear();
 		owner.activeQueryContexts.clear();
@@ -3196,7 +3252,8 @@ export default async function (pi: ExtensionAPI) {
 			},
 			async execute(_id, params, signal, onUpdate, ctx) {
 				const privacy = ctx.sessionManager && askPrivacy.get(ctx.sessionManager);
-				if (!privacy || secretPolicy?.cfgSecretsEnabled.get(privacy) !== false) {
+				const hideSecrets: unknown = privacy && secretPolicy?.cfgSecretsEnabled.get(privacy);
+				if (hideSecrets !== false && hideSecrets !== "off") {
 					return {
 						content: [{ type: "text" as const, text: "AskClaude is unavailable when OMP’s Hide Secrets is enabled or its policy cannot be determined. Delegation does not use OMP’s outbound secret filter." }],
 						details: { error: true },
