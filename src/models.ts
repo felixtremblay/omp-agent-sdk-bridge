@@ -142,6 +142,8 @@ export function buildModels<T extends { id: string; [key: string]: any }>(
 			id,
 			name: name as string,
 			reasoning, input, contextWindow: contextWindow as number, maxTokens: maxTokens as number,
+			// Match OMP's custom Anthropic endpoint limit. Evicting old screenshots changes the cached prefix.
+			imageCountBudget: input?.includes("image") ? 90 : undefined,
 			...(thinking ? { thinking } : {}),
 			...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 			// OMP's list prices, the same ones every other model's footer and stats use. Your

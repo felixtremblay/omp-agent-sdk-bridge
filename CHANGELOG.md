@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-16
+
+### Fixed
+- Keep up to 90 images in bridge requests so adding a sixth screenshot no longer forces a conversation rebuild and cache miss.
+
 ## [1.0.0] - 2026-12-03
 
 ### Changed

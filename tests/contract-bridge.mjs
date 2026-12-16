@@ -229,6 +229,28 @@ function toolRequest(id) {
 function toolResult(id, text) {
 	return { role: "toolResult", toolCallId: id, content: [{ type: "text", text }], timestamp: 3 };
 }
+
+{
+	const { clampProviderContextImages } = await import("@oh-my-pi/pi-coding-agent/session/provider-image-budget");
+	const screenshots = Array.from({ length: 91 }, (_, i) => {
+		const result = toolResult(`read-${i}`, "Screenshot");
+		result.content.push({ type: "image", mimeType: "image/png", data: btoa(`image-${i}`) });
+		return result;
+	});
+	for (const id of ["claude-fable-5-2", "claude-opus-5-5"]) {
+		const selected = registry.find("claude-bridge", id);
+		for (const count of [6, 90]) {
+			const history = screenshots.slice(0, count);
+			const { messages } = clampProviderContextImages({ messages: history }, selected);
+			assert.deepEqual(messages, history, `${id} keeps the screenshot history at ${count} images`);
+		}
+		const { messages: overflow } = clampProviderContextImages({ messages: screenshots }, selected);
+		assert.ok(!overflow[0].content.some(block => block.type === "image"), `${id} evicts the oldest screenshot above the limit`);
+		assert.deepEqual(overflow.at(-1), screenshots.at(-1));
+	}
+}
+console.log("ok   Fable and Opus retain the screenshot prefix through 90 images");
+
 async function withToolClient(server, action) {
 	const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 	await server.instance.connect(serverSide);
