@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Opus 5.6 and Sonnet 5.6 in the picker and AskClaude with OMP 19.8.7 or a refreshed catalog that lists them. Both use native 1M context and support low through max effort. Thinking off selects low effort with no summary on these models.
+
+### Changed
+- Bundled Claude Agent SDK 0.3.354. Inline settings now travel over stdin instead of the command line. A custom Claude Code executable must be at least 2.1.327, or 2.1.354 for the 5.6 models.
+
+### Fixed
+- Enforce a selected 200K window on models that otherwise run at 1M even without a suffix.
+- Discard replies and tool calls when Claude reports that schema enforcement failed.
+- OMP's MCP optimizer and other callers can request a per-response output limit. Claude Code can automatically continue a reply, so total usage and returned text can exceed the limit.
+- Keep all parts of continued replies, count each response's usage and cost, and use only the last response's context size for compaction. A reply that runs out of continuations ends as truncated, without API error text.
+
 ## [1.0.2] - 2026-12-16
 
 ### Fixed

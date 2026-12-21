@@ -71,7 +71,7 @@ test("the 5-minute and 1-hour cache-write split is passed on for OMP to price", 
 test("reasoning tokens are reported when Claude Code gives them", () => {
 	const target = blank();
 	assert.equal(applyClaudeUsage(target, { thinking_tokens: 42 }, opus, price), 42);
-	assert.equal(target.reasoning, 42);
+	assert.equal(target.reasoningTokens, 42);
 	assert.equal(applyClaudeUsage(blank(), {}, opus, price), undefined);
 });
 
@@ -79,13 +79,13 @@ test("nested thinking is a breakdown of output, including an explicit zero on a 
 	const usage = blank();
 	const report = { input_tokens: 4, output_tokens: 100, reasoning_tokens: 3, output_tokens_details: { thinking_tokens: 68 } };
 	assert.equal(applyClaudeUsage(usage, report, opus, price), 68);
-	assert.equal(usage.reasoning, 68);
+	assert.equal(usage.reasoningTokens, 68);
 	assert.equal(usage.totalTokens, 104);
 	assert.equal(usage.cost.output, 0.002);
 	applyClaudeUsage(usage, { ...report, output_tokens_details: { thinking_tokens: 0 } }, opus, price);
-	assert.equal(usage.reasoning, 0);
+	assert.equal(usage.reasoningTokens, 0);
 	applyClaudeUsage(usage, { ...report, output_tokens_details: null }, opus, price);
-	assert.equal(usage.reasoning, 3);
+	assert.equal(usage.reasoningTokens, 3);
 });
 
 test("registered Claude models keep OMP's list prices instead of being zeroed", () => {

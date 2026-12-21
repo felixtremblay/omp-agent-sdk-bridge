@@ -1,7 +1,6 @@
 // Model catalog + context-window policy for the /model picker.
 //
-// The picker is driven by OMP's Anthropic catalog as of OMP's last daily refresh (the
-// bundled one if there is none), so new Claude models show up without a bridge or OMP release.
+// The picker follows OMP's refreshed Anthropic catalog or its bundled offline copy.
 // Models whose window is 1M (measured, or stated by the catalog for a new model) get
 // one entry under the catalog's own name. Only where the window is a real plan
 // difference (plan-gated models) is the unsuffixed id the default window while the
@@ -10,6 +9,8 @@
 //
 // Deliberately free of runtime imports so tests can load it without OMP.
 
+import type { Model } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+
 export type ContextWindowMode = "auto" | "1m" | "200k";
 export type WindowKind = "1m" | "200k";
 
@@ -17,6 +18,8 @@ export type LongContextSettings = {
 	plan: "pro" | "max";
 	longContextExtraUsage: boolean;
 	contextWindow: ContextWindowMode;
+	/** Claude Code's inherited limit also rules out explicit 1M variants. */
+	disableOneMContext?: boolean;
 	/** Model ids pinned to a 200K default (bare id) — escape hatch for a model Claude Code won't serve at 1M. */
 	forceTwoHundredK?: string[];
 };
@@ -33,12 +36,26 @@ export const ONE_M_CONTEXT = 1_000_000;
 
 // --- Measured Claude Code (Agent SDK, claude.ai login) behavior ---
 //
-// - `[1m]` is the reliable way to request 1M; bare ids serve 200K.
+// - Recent models have native 1M context. A 200K request also needs Claude Code's
+//   documented context limit, not just the bare model id.
 // - An unentitled `[1m]` id is rejected outright (400/429) on every turn. Every
 //   model since Opus 4.7 has had 1M included on every plan, so a new model the
 //   catalog lists at 1M defaults to it; `forceTwoHundredK` pins one that doesn't.
 // Sources: pi-claude-bridge diag/CONTEXT-SIZE.md (through 2026-10-30) and the
 // omp-claude-bridge 0.8 measurements.
+
+/** Models measured at 1M with the bare id. */
+const NATIVE_ONE_M: Record<string, true> = {
+	"claude-opus-4-7": true,
+	"claude-opus-5-6": true,
+	"claude-sonnet-5-6": true,
+};
+
+/** The native provider's thinking-off policy is not inherited by custom providers. */
+const ADAPTIVE_ONLY: Record<string, true> = {
+	"claude-opus-5-6": true,
+	"claude-sonnet-5-6": true,
+};
 
 /** `[1m]` measured to serve 1M on every plan. */
 const MEASURED_ONE_M = new Set([
@@ -53,9 +70,6 @@ const MEASURED_ONE_M = new Set([
 	"claude-haiku-5-5",
 ]);
 
-/** Bare id already serves 1M, and no 200K runtime exists. */
-const BARE_IS_ONE_M = new Set(["claude-opus-4-7"]);
-
 /** `[1m]` works, but only on some plans. */
 const PLAN_GATED_ONE_M: Record<string, (s: LongContextSettings) => boolean> = {
 	// 1M on Max / Extra Usage; 429 on Pro without it.
@@ -66,27 +80,20 @@ const PLAN_GATED_ONE_M: Record<string, (s: LongContextSettings) => boolean> = {
 
 /** Is a 1M runtime known or plausible (catalog says 1M) for this model? */
 function hasOneMRuntime(id: string, catalogWindow: number | undefined): boolean {
-	return MEASURED_ONE_M.has(id) || BARE_IS_ONE_M.has(id) || id in PLAN_GATED_ONE_M || (catalogWindow ?? 0) >= ONE_M_CONTEXT;
+	return id in NATIVE_ONE_M || MEASURED_ONE_M.has(id) || id in PLAN_GATED_ONE_M || (catalogWindow ?? 0) >= ONE_M_CONTEXT;
 }
 
-export function runtimeFor(id: string, kind: WindowKind, catalogWindow?: number): ClaudeCodeRuntimeModel | null {
-	if (kind === "200k") {
-		return BARE_IS_ONE_M.has(id) ? null : { cliModelId: id, servedWindow: TWO_HUNDRED_K_CONTEXT };
-	}
-	if (BARE_IS_ONE_M.has(id)) return { cliModelId: id, servedWindow: ONE_M_CONTEXT };
-	return hasOneMRuntime(id, catalogWindow) ? { cliModelId: `${id}[1m]`, servedWindow: ONE_M_CONTEXT } : null;
+function runtimeFor(id: string, kind: WindowKind, settings: LongContextSettings, catalogWindow?: number): ClaudeCodeRuntimeModel | null {
+	if (kind === "200k") return { cliModelId: id, servedWindow: TWO_HUNDRED_K_CONTEXT };
+	if (settings.disableOneMContext || !hasOneMRuntime(id, catalogWindow)) return null;
+	return { cliModelId: id in NATIVE_ONE_M ? id : `${id}[1m]`, servedWindow: ONE_M_CONTEXT };
 }
 
 /** Window the unsuffixed id should use under the current settings. */
 export function defaultWindowFor(id: string, settings: LongContextSettings, catalogWindow?: number): WindowKind {
-	const available = (k: WindowKind) => runtimeFor(id, k, catalogWindow) != null;
-	let preferred: WindowKind;
-	if (settings.forceTwoHundredK?.includes(id)) preferred = "200k";
-	else if (settings.contextWindow !== "auto") preferred = settings.contextWindow;
-	else if (PLAN_GATED_ONE_M[id]) preferred = PLAN_GATED_ONE_M[id](settings) ? "1m" : "200k";
-	else preferred = hasOneMRuntime(id, catalogWindow) ? "1m" : "200k"; // new models: trust the catalog
-	if (available(preferred)) return preferred;
-	return preferred === "1m" ? "200k" : "1m";
+	if (settings.disableOneMContext || settings.contextWindow === "200k" || settings.forceTwoHundredK?.includes(id)) return "200k";
+	if (settings.contextWindow === "auto" && id in PLAN_GATED_ONE_M) return PLAN_GATED_ONE_M[id](settings) ? "1m" : "200k";
+	return hasOneMRuntime(id, catalogWindow) ? "1m" : "200k";
 }
 
 // --- Effective window ---
@@ -130,21 +137,21 @@ function compareModels(a: string, b: string): number {
 /** Models hidden unless the user opts in: not generally served to claude.ai plans. */
 export const DEFAULT_EXCLUDED_MODELS = ["mythos"];
 
-export function buildModels<T extends { id: string; [key: string]: any }>(
-	catalog: T[],
-	exclude: string[] = DEFAULT_EXCLUDED_MODELS,
-) {
+type CatalogModel = Pick<Model, "id" | "name" | "input" | "reasoning" | "contextWindow" | "maxTokens" | "thinking" | "cost"> & {
+	thinkingLevelMap?: Record<string, string | null | undefined>;
+};
+
+export function buildModels(catalog: readonly CatalogModel[], exclude: string[] = DEFAULT_EXCLUDED_MODELS) {
 	return catalog
 		.filter((m) => typeof m.id === "string" && m.id.startsWith("claude-") && !isDatedAlias(m.id))
 		.filter((m) => !exclude.some((pattern) => pattern && m.id.includes(pattern)))
 		.sort((a, b) => compareModels(a.id, b.id))
 		.map(({ id, name, reasoning, input, contextWindow, maxTokens, thinking, thinkingLevelMap, cost }) => ({
 			id,
-			name: name as string,
-			reasoning, input, contextWindow: contextWindow as number, maxTokens: maxTokens as number,
+			name, reasoning, input, contextWindow, maxTokens,
 			// Match OMP's custom Anthropic endpoint limit. Evicting old screenshots changes the cached prefix.
 			imageCountBudget: input?.includes("image") ? 90 : undefined,
-			...(thinking ? { thinking } : {}),
+			...(thinking ? { thinking: id in ADAPTIVE_ONLY ? { ...thinking, requiresEffort: true } : thinking } : {}),
 			...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 			// OMP's list prices, the same ones every other model's footer and stats use. Your
 			// plan doesn't bill per token, so this is the API-equivalent cost of the usage.
@@ -179,7 +186,7 @@ export function buildVariantModels<T extends { id: string; name: string; context
 		// window only where it is a real plan difference: the plan-gated models.
 		if (!(m.id in PLAN_GATED_ONE_M)) kinds.length = 1;
 		const variants = kinds.flatMap((kind) => {
-			const runtime = runtimeFor(m.id, kind, m.contextWindow);
+			const runtime = runtimeFor(m.id, kind, settings, m.contextWindow);
 			return runtime ? [{ kind, runtime }] : [];
 		});
 		// A window label only means something when there is another window to pick.
@@ -202,13 +209,9 @@ export function buildVariantModels<T extends { id: string; name: string; context
 export function resolveRuntime(registeredId: string, settings: LongContextSettings, catalogWindow?: number): ClaudeCodeRuntimeModel {
 	const { baseId, forced } = parseVariantId(registeredId);
 	const kind = forced ?? defaultWindowFor(baseId, settings, catalogWindow);
-	const runtime = runtimeFor(baseId, kind, catalogWindow);
+	const runtime = runtimeFor(baseId, kind, settings, catalogWindow);
 	if (!runtime) throw new Error(`claude-bridge: model ${registeredId} has no Claude Code runtime for a ${kind} window`);
 	return runtime;
-}
-
-export function claudeCodeModelId(model: { id: string }, settings: LongContextSettings, catalogWindow?: number): string {
-	return resolveRuntime(model.id, settings, catalogWindow).cliModelId;
 }
 
 /** Exact match first, then the newest partial match ("opus" → newest Opus). */

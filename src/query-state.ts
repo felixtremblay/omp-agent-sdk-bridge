@@ -10,6 +10,7 @@ import type { Query, SDKMessage, SDKRateLimitInfo } from "@anthropic-ai/claude-a
 import type { ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import type { Fingerprint } from "./usage-ledger.js";
 import type { ThinkingPlan } from "./effort.js";
+import { emptyUsage, ReplyUsage } from "./usage.js";
 
 export interface PendingToolCall {
 	toolName: string;
@@ -29,7 +30,7 @@ export class QueryContext {
 	activeQuery: Query | null = null;
 	fingerprint?: Fingerprint;
 	sessionKey?: string;
-	modelPlan?: { cliModel: string; thinking: ThinkingPlan; cwd?: string; systemKey?: string; toolsKey?: string };
+	modelPlan?: { cliModel: string; thinking: ThinkingPlan; maxTokens?: number; cwd?: string; systemKey?: string; toolsKey?: string };
 	/** Rebind the active AbortSignal for the current turn of this query (persistent or in-memory). */
 	setSignal?: (signal: AbortSignal | undefined) => void;
 	/** A session-owned SDK query that keeps its history only in memory. */
@@ -60,8 +61,8 @@ export class QueryContext {
 	rateLimitStop?: SDKRateLimitInfo;
 	autoLearnCapture = false;
 	toolsDisabled = false;
-	/** Tool requests that must end locally and never wait for OMP results. */
-	terminalToolTurn = false;
+	/** The SDK child must close without waiting for tool results or another prompt. */
+	terminalTurn = false;
 	nextHandlerIdx = 0;
 	deferredUserMessages: ContentBlockParam[][] = [];
 	/** Error text from a failed Claude Code result (is_error / non-success subtype). */
@@ -81,6 +82,8 @@ export class QueryContext {
 
 	// Per-turn (reset together)
 	turnOutput: AssistantMessage | null = null;
+	replyUsage!: ReplyUsage;
+	discardResponse = false;
 	turnStarted = false;
 	responseStart = 0;
 	streamResponseId?: string;
@@ -123,10 +126,11 @@ export class QueryContext {
 		this.turnOutput = {
 			role: "assistant", content: [],
 			api: model.api, provider: model.provider, model: model.id,
-			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			usage: emptyUsage(),
 			stopReason: "stop", timestamp: Date.now(),
 		};
+		this.replyUsage = new ReplyUsage();
+		this.discardResponse = false;
 		this.turnStarted = false;
 		this.lastAssistantUuid = undefined;
 		this.responseStart = 0;

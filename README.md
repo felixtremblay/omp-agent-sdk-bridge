@@ -1,8 +1,8 @@
 # omp-agent-sdk-bridge
 
-> **This is an updated version** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge), which is itself an Oh My Pi port of Eli Dickinson's [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge). It has been rebuilt for Oh My Pi 19.3.0 and the current Claude Agent SDK, with security, billing and compliance fixes; see the [CHANGELOG](CHANGELOG.md).
+> **This is an updated version** of [DevVig/omp-claude-bridge](https://github.com/DevVig/omp-claude-bridge), which is itself an Oh My Pi port of Eli Dickinson's [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge). See the [CHANGELOG](CHANGELOG.md) for compatibility, billing and compliance fixes.
 >
-> **If you've come across this repository:** don't install it blind. Ask your own Claude Opus 5.5 (for example in Claude Code) to integrate it for you. It can check that your OMP and Claude Code versions are compatible, set up the config for your plan, and verify that everything works on your machine, so you don't run into problems. You can paste this:
+> **If you've come across this repository:** check compatibility and your plan settings before installing. You can ask your coding assistant:
 >
 > *"Review https://github.com/felixtremblay/omp-agent-sdk-bridge, then install and integrate it into my Oh My Pi setup. Check that my OMP and Claude Code versions are compatible, set up claude-bridge.json for my Claude plan, and verify it with a short test turn."*
 
@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP 19.3.0 or newer and a working Claude Code login. The offline contract suite runs against OMP 19.3.0; the previously advertised 18.15 release lacks required extension APIs.
+Requires OMP 19.3.0 or newer and a working Claude Code login. For **[Opus and Sonnet 5.6](https://code.claude.com/docs/en/model-config#model-aliases)** use OMP 19.8.7 or a refreshed catalog that lists them, and Claude Code 2.1.354 or newer. Agent SDK 0.3.354 bundles that version. A custom `provider.pathToClaudeCodeExecutable` needs at least 2.1.327 for other models. Run `claude update` to upgrade a native install.
 
 ## Terms of Service: what this does and doesn't do
 
@@ -39,7 +39,7 @@ Usage limits on Pro/Max/Ultra *"assume ordinary, individual usage of Claude Code
 - Keep unattended automation off your subscription. Scheduled or always-on agents, and large subagent fleets running while you're away, are where *"ordinary, individual usage"* ends; use an API key (`billing: "apiKey"`) for that.
 - OMP's background roles (`modelRoles` such as `smol`) are fine on `claude-bridge/…` models as far as the terms go: they serve your own interactive work, the way Claude Code uses a small model for titles and summaries. They do count against your plan limits and add a few seconds per call while Claude Code starts, so a cheap, fast model is usually the better pick for them.
 - Your prompts remain subject to Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup), as they would be in Claude Code.
-- Don't use Claude's outputs to train or fine-tune a model (the Usage Policy effective November 12, 2026 forbids it without Anthropic's authorization, and the Consumer Terms already did). Keeping them in a memory or notes system is fine; turning them into a training set is not.
+- Don't use Claude's outputs to train or fine-tune a model without Anthropic's authorization. Keeping them in a memory or notes system is fine; turning them into a training set is not.
 - You're responsible for what the agent does through its tools, including OMP's computer use and browser tools. Supervise input actions, and don't use them to get around another site's terms or bot checks (CAPTCHAs, rate limits, sign-up automation).
 
 ## Install
@@ -70,30 +70,29 @@ omp plugin install ./omp-agent-sdk-bridge
 Then:
 
 1. Log in to Claude Code once: run `claude` in a terminal and type `/login`. The bridge uses Claude Code's login, not OMP's `/login`.
-2. In OMP, pick a `claude-bridge/…` model with `/model`, e.g. `claude-bridge/claude-opus-5-5`.
+2. In OMP, pick `claude-bridge/claude-opus-5-6` or `claude-bridge/claude-sonnet-5-6` with `/model`.
 
-To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts --model claude-bridge/claude-sonnet-5-5`.
+To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts --model claude-bridge/claude-sonnet-5-6`.
 
 ## Models and context windows
 
-The picker follows OMP's Anthropic catalog. OMP refreshes that catalog daily, and the bridge builds the picker from the refreshed list when OMP loads it, so a new Claude model appears the next time OMP starts after the refresh that found it, without waiting for an OMP or bridge release. Dated snapshot ids are hidden, and so is Mythos (not served to claude.ai plans; set `provider.excludeModels: []` to show it).
+The picker follows OMP's daily Anthropic catalog refresh, with the bundled catalog available offline. OMP 19.8.7 bundles both 5.6 models. Dated snapshot ids and Mythos are hidden by default. Set `provider.excludeModels: []` to show Mythos.
 
 Newer models have 1M included on every plan, so they get **one entry**, at 1M and under the model's plain name. A separate 200K entry would only compact earlier, and OMP's own compaction threshold (`compaction.thresholdTokens`) already does that for any model. A second entry appears only where the window is a real plan difference; there the plain id is the default, the other gets a `-1m` / `-200k` suffix, and both are labelled with their window, e.g. *Claude Opus 4.6 (200K)* and *Claude Opus 4.6 (1M)*:
 
 | Model | Picker entries |
 | --- | --- |
-| Fable 5 / 5.1 / 5.2, Opus 5.5 / 5 / 4.8, Sonnet 5.5 / 5, Haiku 5.5 | one, 1M (included on every plan) |
-| Opus 4.7 | one, 1M (Claude Code serves no 200K runtime for it) |
+| Fable 5 / 5.1 / 5.2, Opus 5.6 / 5.5 / 5 / 4.8 / 4.7, Sonnet 5.6 / 5.5 / 5, Haiku 5.5 | one, 1M (included on every plan) |
 | Opus 4.6 | 200K + `-1m`; 1M is the default on Max (`plan: "max"`) or with `longContextExtraUsage` |
 | Sonnet 4.6 | 200K + `-1m`; 1M is the default with `longContextExtraUsage` |
 | Haiku 4.5 and other 200K-only models | one, 200K |
 | new models the catalog lists at 1M | one, 1M: every model since Opus 4.7 has had it on every plan. If one is rejected at 1M, pin it with `forceTwoHundredK` |
 
-`provider.contextWindow: "200k"` makes 200K the default everywhere; `provider.forceTwoHundredK` pins individual models to 200K.
+`provider.contextWindow: "200k"` makes 200K the default; `provider.forceTwoHundredK` pins individual models to 200K. If you export `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, the picker offers only 200K windows. If you set that limit only in Claude Code's settings file, also set the bridge's `contextWindow` to `"200k"` so OMP knows when to compact.
 
 **Usable window.** Claude Code refuses requests locally at `window − 23K` (977K on 1M, 177K on 200K). The bridge registers that usable size, so OMP's auto-compaction fires before Claude Code would refuse. Where a model has both windows, the picker label still names the served one.
 
-Thinking levels map to Claude Code's effort, clamped to what each model supports (e.g. `xhigh` on Sonnet 4.6 sends `high`). `off` really turns thinking off.
+Thinking levels map to Claude Code's effort, clamped to what each model supports (e.g. `xhigh` on Sonnet 4.6 sends `high`). Opus and Sonnet 5.6 support `low`, `medium`, `high`, `xhigh` and `max`. Their adaptive thinking cannot be disabled, so `off` requests low effort with the summary hidden. Thinking tokens still count.
 
 ## What reaches Claude
 
@@ -132,6 +131,7 @@ Kept **out** of bridge turns by default, because OMP owns these:
 - **Screenshots and other images.** OMP keeps up to 90 images per bridge request. Beyond that limit, removing older images changes the conversation history and can cause a cache miss.
 - **5-minute cache by default.** On a subscription Claude Code would otherwise write 1-hour cache entries, which cost 2× input against 1.25× for 5-minute ones (reads cost the same). Replayed over 21 real bridge sessions, 5 minutes came out about 10% cheaper, the extra misses from longer pauses included. Set `provider.promptCacheTtl` to `"1h"` for long idle gaps, or `"default"` to leave Claude Code's own choice. It uses Claude Code's documented `CLAUDE_CODE_PROMPT_CACHE_TTL` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`.
 - **Idle refreshes for saved conversations.** With `providers.cacheWarming: idle`, a refresh uses an unsaved fork, denies tools and closes on the first generated block, delta or thinking progress. This is a paid request, not a hard one-token cap. `/claude-usage` counts only usage received before cutoff. Set `providers.cacheWarming: off` in OMP to disable warming.
+- **Output limits.** The bridge passes OMP's `maxTokens` to Claude Code as [a per-response limit](https://code.claude.com/docs/en/env-vars), including for MCP tool descriptions, summaries and ordinary conversations. Claude Code may automatically continue a response. The combined reply and total usage can exceed the limit. OMP sees the combined cost but only the last response's context size. The bridge does not advertise a hard cap. One-token requests are reserved for cache replay.
 - **On OMP 19.5+**, when the catalog has no refresh method for this provider, the bridge schedules the refresh itself only for an interactive, saved main conversation. It checks a five-minute cache after about 4.5 minutes, stops on a miss or pending input, and never schedules past 30 minutes idle. These requests appear in the bridge ledger, not OMP's native warming journal.
 - **Claude-plan break-even rule.** With a verified Claude login the bridge also refreshes an idle conversation when the expected saving exceeds the refresh cost but falls below OMP's dollar threshold. OMP's streaming spend limits still apply. Set `provider.cacheWarming: "omp"` to keep OMP's decision rule on every billing route. Unless you opted in, Extra Usage reported by any request in the session, including a side conversation, cancels pending and active refreshes and stops further warming for that session. A refresh cannot observe events after it closes; the next real turn still checks for Extra Usage.
 - **Rebuilds can keep the cache.** When a clean checkpoint is available after an abort or failure, the bridge preserves Claude Code's records through that point and converts only the later messages. If the mirror is missing or the conversation was rewritten, it can rebuild from OMP's history instead.
@@ -206,7 +206,7 @@ Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in i
 - **Effort changes**: changing just the effort level updates the running query at the next tool result or prompt, including with `--no-session`. [Claude Code controls when it takes effect](https://code.claude.com/docs/en/agent-sdk/typescript#applyflagsettings). On models that preserve the cache when effort changes, this can be the next user turn.
 - **Request status**: OMP receives stream activity, including thinking before any text, and SDK retries. A hidden thinking estimate signals progress only. It is never added to the reply or token totals.
 - **One-shot calls**: tool-less calls (compaction summaries, titles, recaps, handoffs) run as isolated, unpersisted single-turn queries with OMP's own prompt for that call. They never touch a mirror.
-- **Hard output caps**: Claude Agent SDK cannot enforce them. With a bridge model selected, OMP 19.3's `/annotate` can fall back to including the full source rather than a short summary. Switch to a model that supports output caps before using `/annotate`, or select a cap-capable model for OMP's `commit` role for uncached commit generation.
+- **Changing output limits**: an explicit limit takes precedence over Claude Code's settings file, but not a smaller `CLAUDE_CODE_MAX_OUTPUT_TOKENS` exported in your shell. To change a limit during a tool round, the bridge starts a new process with the saved history and completed results. Without session persistence, retry with the original limit instead.
 - **Large cache writes**: a cache write of 64K tokens or more (a rebuilt or freshly started long session) takes a few seconds to become readable. If a tool result comes back sooner, the bridge holds it until 5 seconds after that response started, so Claude Code's next request reads the cache instead of writing the whole history again. Tools that take longer are never held; the hold shows as `heldMs` in the ledger.
 - **Failures**: SDK errors and streams that end without a terminal result fail the turn. If Claude fails while OMP is running a tool, the next callback gets that error even if you added a steer. A retry reuses the tool results that already ran. AskClaude cancellation reports an error, not partial work as success.
 
@@ -217,6 +217,8 @@ Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in i
 `CLAUDE_BRIDGE_CLI_DEBUG=1` separately enables the SDK's own debug files and raw stderr captures under `cc-cli-logs/` next to the bridge log. These may include sensitive data. Keep them private and share only redacted excerpts.
 
 ## Development
+
+Use Bun 1.4.4 for the OMP 19.8.7 contracts, as in CI.
 
 ```bash
 bun install
