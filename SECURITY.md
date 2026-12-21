@@ -3,7 +3,7 @@
 ## Supported versions
 
 This project follows a rolling release model. Security fixes land on the latest
-`0.x` release.
+`1.x` release.
 
 | Version | Supported |
 | ------- | --------- |

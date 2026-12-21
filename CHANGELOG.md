@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Added
 - Opus 5.6 and Sonnet 5.6 in the picker and AskClaude with OMP 19.8.7 or a refreshed catalog that lists them. Both use native 1M context and support low through max effort. Thinking off selects low effort with no summary on these models.
 
