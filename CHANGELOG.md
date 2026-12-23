@@ -9,6 +9,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - Requires OMP 19.8.12 or newer. The bundled Agent SDK is 0.3.357 (Claude Code 2.1.357).
 
+### Fixed
+- Asides can read files and see completed tool results while the main conversation keeps working. OMP enforces the read-only tool set.
+- Avoid replaying stale signed thinking after compaction or when a follow-up aside sees new main conversation history.
+- Let OMP recover from schema failures within its retry limit without repeating completed tools.
+- Keep the replacement answer and report the serving model when Claude Code switches models. Discard declined tool calls before execution.
+- When a reply fails or is cancelled before any visible output, keep its prompt in the conversation as OMP's built-in Anthropic provider does, without a placeholder reply.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

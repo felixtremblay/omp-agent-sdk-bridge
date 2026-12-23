@@ -54,10 +54,10 @@ export function isProtectedThinking(block: AssistantMessage["content"][number]):
 	return block.type === "redactedThinking" || (block.type === "thinking" && Boolean(block.thinkingSignature));
 }
 
-/** A thinking-only record is discarded on resume, so it cannot separate two prompts. */
+/** Claude Code discards a thinking-only record on resume, and OMP drops a failed or cancelled reply without
+ * visible output, so neither can separate two prompts. */
 export function isInvisibleReply(message: PiMessage): boolean {
 	return message.role === "assistant" && Array.isArray(message.content) &&
-		(message.stopReason === "stop" || message.stopReason === "length") &&
 		message.content.every(block => block.type === "thinking" || block.type === "redactedThinking" ||
 			(block.type === "text" && !block.text.trim()));
 }
@@ -73,9 +73,10 @@ export function protectedThinkingModel(message: AssistantMessage): string | unde
 }
 
 export function thinkingRewriteAt(message: PiMessage): number | undefined {
-	if (message.role === "user") return message.historyRewriteAt;
-	if (message.role === "toolResult") return message.prunedAt;
-	return undefined;
+	const marks = [message.shakeRewriteAt];
+	if (message.role === "user") marks.push(message.historyRewriteAt);
+	if (message.role === "toolResult") marks.push(message.prunedAt, message.compactedAt);
+	return Math.max(...marks.map(at => at ?? 0)) || undefined;
 }
 
 type ReplayBlock = Exclude<SessionMessage["content"], string>[number]
@@ -118,6 +119,8 @@ export function convertPiMessages(
 	const replayModel = modelId?.replace(/\[1m\]$/, "");
 
 	for (const msg of messages) {
+		// The marker changes the prefix of later replies, not the thinking that led this one.
+		const prefixRewriteAt = rewriteAt;
 		const marker = thinkingRewriteAt(msg);
 		if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
 		// OMP 18 "developer" messages (auto-continue, injected notes) have no Claude Code
@@ -147,7 +150,7 @@ export function convertPiMessages(
 					blocks.push({ type: "text", text: block.text });
 				} else if (block.type === "thinking" || block.type === "redactedThinking") {
 					if (!isProtectedThinking(block)) continue;
-					keepThinking ??= replayModel !== undefined && msg.timestamp > rewriteAt && protectedThinkingModel(msg) === replayModel;
+					keepThinking ??= replayModel !== undefined && msg.timestamp > prefixRewriteAt && protectedThinkingModel(msg) === replayModel;
 					if (!keepThinking) continue;
 					if (block.type === "redactedThinking") blocks.push({ type: "redacted_thinking", data: block.data });
 					else blocks.push({ type: "thinking", thinking: block.thinking, signature: block.thinkingSignature! });

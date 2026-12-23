@@ -17,13 +17,7 @@ export interface PendingToolCall {
 	resolve: (result: McpResult) => void;
 }
 
-// OMP 19.3 has the frame observer but not the provider retry observer.
-interface RequestObservers {
-	onSseEvent?: SimpleStreamOptions["onSseEvent"];
-	onProviderRetry?: (retry: {
-		at: number; attempt: number; maxAttempts: number; delayMs: number; status?: number; reason: string;
-	}, model: Model) => void;
-}
+type RequestObservers = Pick<SimpleStreamOptions, "onSseEvent" | "onProviderRetry">;
 
 export class QueryContext {
 	// Query-scoped (fully isolated per query)
@@ -83,7 +77,9 @@ export class QueryContext {
 	// Per-turn (reset together)
 	turnOutput: AssistantMessage | null = null;
 	replyUsage!: ReplyUsage;
-	discardResponse = false;
+	failedResponse?: "schema_enforcement_failed" | "refusal";
+	/** SDK message behind each block: Claude Code names those when it withdraws a response. */
+	readonly blockUuids = new WeakMap<object, string>();
 	turnStarted = false;
 	responseStart = 0;
 	streamResponseId?: string;
@@ -130,7 +126,7 @@ export class QueryContext {
 			stopReason: "stop", timestamp: Date.now(),
 		};
 		this.replyUsage = new ReplyUsage();
-		this.discardResponse = false;
+		this.failedResponse = undefined;
 		this.turnStarted = false;
 		this.lastAssistantUuid = undefined;
 		this.responseStart = 0;
