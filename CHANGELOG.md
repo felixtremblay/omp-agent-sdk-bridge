@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Requires OMP 19.8.12 or newer. The bundled Agent SDK is 0.3.357 (Claude Code 2.1.357).
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

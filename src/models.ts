@@ -51,12 +51,6 @@ const NATIVE_ONE_M: Record<string, true> = {
 	"claude-sonnet-5-6": true,
 };
 
-/** The native provider's thinking-off policy is not inherited by custom providers. */
-const ADAPTIVE_ONLY: Record<string, true> = {
-	"claude-opus-5-6": true,
-	"claude-sonnet-5-6": true,
-};
-
 /** `[1m]` measured to serve 1M on every plan. */
 const MEASURED_ONE_M = new Set([
 	"claude-fable-5-2",
@@ -151,7 +145,7 @@ export function buildModels(catalog: readonly CatalogModel[], exclude: string[] 
 			name, reasoning, input, contextWindow, maxTokens,
 			// Match OMP's custom Anthropic endpoint limit. Evicting old screenshots changes the cached prefix.
 			imageCountBudget: input?.includes("image") ? 90 : undefined,
-			...(thinking ? { thinking: id in ADAPTIVE_ONLY ? { ...thinking, requiresEffort: true } : thinking } : {}),
+			...(thinking ? { thinking } : {}),
 			...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 			// OMP's list prices, the same ones every other model's footer and stats use. Your
 			// plan doesn't bill per token, so this is the API-equivalent cost of the usage.

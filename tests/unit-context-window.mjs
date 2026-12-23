@@ -40,12 +40,11 @@ test("catalog projection: newest first, flagship families first, no dated aliase
 
 test("5.6 uses catalog limits, pricing and effort levels without exposing disabled thinking", () => {
 	const fresh = { id: "claude-opus-5-6", name: "Claude Opus 5.6 (1M)", contextWindow: 1_000_000, maxTokens: 64_000,
-		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 }, thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"] } };
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 }, thinking: { mode: "anthropic-adaptive", efforts: ["low", "high"], requiresEffort: true } };
 	const [model] = buildModels([fresh]);
 	assert.equal(model.maxTokens, 64_000);
 	assert.deepEqual(model.cost, fresh.cost);
-	assert.deepEqual(model.thinking, { ...fresh.thinking, requiresEffort: true });
-	assert.equal(fresh.thinking.requiresEffort, undefined);
+	assert.deepEqual(model.thinking, fresh.thinking);
 	const excluded = buildModels(CATALOG, ["5-6"]);
 	assert.equal(resolveModel(excluded, "sonnet").id, "claude-sonnet-5-5");
 	assert.equal(resolveModel(excluded, "opus").id, "claude-opus-5-5");

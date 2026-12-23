@@ -13,7 +13,7 @@ An [Oh My Pi](https://omp.sh) extension that uses the official [Claude Agent SDK
 - **Billing guardrails**: explicit billing modes check the SDK's reported route before sending your prompt, and the bridge stops on an Extra Usage event unless you opt in.
 - **AskClaude tool**: when another provider is active, delegate a review or question to Claude (read-only by default).
 
-Requires OMP 19.3.0 or newer and a working Claude Code login. For **[Opus and Sonnet 5.6](https://code.claude.com/docs/en/model-config#model-aliases)** use OMP 19.8.7 or a refreshed catalog that lists them, and Claude Code 2.1.354 or newer. Agent SDK 0.3.354 bundles that version. A custom `provider.pathToClaudeCodeExecutable` needs at least 2.1.327 for other models. Run `claude update` to upgrade a native install.
+Requires OMP 19.8.12 or newer and a working Claude Code login. Agent SDK 0.3.357 bundles Claude Code 2.1.357. A custom `provider.pathToClaudeCodeExecutable` needs at least 2.1.354 for [Opus and Sonnet 5.6](https://code.claude.com/docs/en/model-config#model-aliases) or 2.1.327 for other models. Run `claude update` to upgrade a native install.
 
 ## Terms of Service: what this does and doesn't do
 
@@ -76,7 +76,7 @@ To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts
 
 ## Models and context windows
 
-The picker follows OMP's daily Anthropic catalog refresh, with the bundled catalog available offline. OMP 19.8.7 bundles both 5.6 models. Dated snapshot ids and Mythos are hidden by default. Set `provider.excludeModels: []` to show Mythos.
+The picker follows OMP's daily Anthropic catalog refresh, with both 5.6 models available offline. Dated snapshot ids and Mythos are hidden by default. Set `provider.excludeModels: []` to show Mythos.
 
 Newer models have 1M included on every plan, so they get **one entry**, at 1M and under the model's plain name. A separate 200K entry would only compact earlier, and OMP's own compaction threshold (`compaction.thresholdTokens`) already does that for any model. A second entry appears only where the window is a real plan difference; there the plain id is the default, the other gets a `-1m` / `-200k` suffix, and both are labelled with their window, e.g. *Claude Opus 4.6 (200K)* and *Claude Opus 4.6 (1M)*:
 
@@ -218,7 +218,7 @@ Use JSON booleans, not quoted strings. A malformed Extra Usage or hooks opt-in i
 
 ## Development
 
-Use Bun 1.4.4 for the OMP 19.8.7 contracts, as in CI.
+Use Bun 1.4.4 for the OMP 19.8.12 contracts, as in CI.
 
 ```bash
 bun install
